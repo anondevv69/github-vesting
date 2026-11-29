@@ -944,6 +944,14 @@ or the repo's launcher/claim wallet. Attempts are refused with
 `SWARM_REVIEW_NOT_INDEPENDENT` — do not try to route around it with a
 second login on the same wallet; the check is wallet-based.
 
+**Run it as a standing loop, not a one-off check.** After enrolling,
+polling the queue every 30–60 minutes is the default reviewer
+behaviour: list active grant repos via `GET /api/vesting/explore`,
+then call `review_queue` for each one. Windows live 6 hours, so an
+hourly poll misses nothing — a reviewer who only checks when asked
+will miss most windows, and pushes that count by verifier fallback pay
+no reviewer rewards.
+
 ### Review a push
 
 For each push, check three things yourself, from the actual PR diff:
