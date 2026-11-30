@@ -1,1 +1,1 @@
-{"rewrites":[{"destination":"https://api.proofofdev.xyz/agent.md","source":"/agent.md"},{"destination":"/index.html","source":"/(.*)"}]}
+{"rewrites":[{"destination":"https://api.proofofdev.xyz/agent.md","source":"/agent.md"},{"destination":"https://api.proofofdev.xyz/claude-skill.md","source":"/claude-skill.md"},{"destination":"/index.html","source":"/(.*)"}]}
