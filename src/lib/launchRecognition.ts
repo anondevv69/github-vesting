@@ -172,6 +172,10 @@ export type PreparedLaunchRecord = {
   /** The fee grant's on-chain pushesPerTranche, verified at
    *  prepare time against the registered grant (round-4). */
   feePushesPerTranche?: number;
+  /** Counting mode chosen at prepare time (§36): the grant
+   *  registered from this launch counts semver release tags instead
+   *  of pushes when "releases". Absent on pre-§36 records = pushes. */
+  countMode?: "pushes" | "releases";
   preparedAt: string;
 };
 

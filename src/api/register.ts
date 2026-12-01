@@ -194,6 +194,10 @@ export async function handleRegister(req: Request, res: Response): Promise<void>
        *  lock to have received — cross-checked against the Locked
        *  event; a mismatch is a hard error, never a silent re-key. */
       grantId?: string;
+      /** Counting mode (§36): "releases" counts semver release tags
+       *  instead of pushes. Falls back to the prepared-launch
+       *  record's mode, then to "pushes". */
+      countMode?: string;
     }
   >;
 
@@ -591,6 +595,17 @@ export async function handleRegister(req: Request, res: Response): Promise<void>
     ownerDid = info?.ownerDid;
   }
 
+  // Counting mode (§36): explicit body value wins; the prepared
+  // launch's recorded mode is next; default "pushes" (the meaning of
+  // every pre-§36 grant). An unrecognised value is ignored, never a
+  // new mode.
+  const countMode: "pushes" | "releases" =
+    body.countMode === "releases" || body.countMode === "pushes"
+      ? body.countMode
+      : prepared?.countMode === "releases"
+        ? "releases"
+        : "pushes";
+
   const now = new Date().toISOString();
   const grant: GrantRecord = {
     repoId,
@@ -599,6 +614,7 @@ export async function handleRegister(req: Request, res: Response): Promise<void>
     recipient,
     token,
     chain: chainKey,
+    countMode,
     totalLocked,
     totalPushesRequired: Number(totalPushesRequired),
     pushesPerMilestone: Number(pushesPerMilestone),

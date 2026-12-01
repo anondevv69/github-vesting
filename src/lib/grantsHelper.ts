@@ -58,6 +58,7 @@ export async function buildGrantEntries(repoId: string, grants: GrantRecord[]) {
       grantId: g.grantId ?? null,
       escrowVersion: g.escrowVersion ?? null,
       escrowAddress: g.escrowAddress ?? null,
+      countMode: g.countMode ?? "pushes",
       recipient: g.recipient,
       token: g.token,
       chain: g.chain,

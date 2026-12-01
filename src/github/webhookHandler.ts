@@ -5,7 +5,7 @@ import { getGrantByRepoFullName } from "../lib/redis";
 import type { PushPayload } from "./pushVerifier";
 import { isClaimOnlyPush } from "../lib/repoClaims";
 import { processRepoClaimFromPush } from "./repoClaimHandler";
-import { processPushForGrant, processPushGrantless } from "./processPush";
+import { processPushForGrant, processPushGrantless, processReleaseForGrant } from "./processPush";
 import { resolveShipReport, recordPushSettlement } from "../api/shipReport";
 
 /** Head SHA of the push (GitHub `after`, else the last commit's id). */
@@ -63,9 +63,98 @@ export async function handleWebhook(req: Request, res: Response): Promise<void> 
       return;
     }
 
-    const claimResult = await processRepoClaimFromPush(payload);
-
     const grant = await getGrantByRepoFullName(repoFullName);
+
+    // Release counting (§36): a tag push is a RELEASE event, never a
+    // branch push. On a releases-mode repo it runs the release
+    // pipeline; everywhere else it is ignored (not logged as a
+    // rejected push — repos tag for many reasons).
+    if (payload.ref?.startsWith("refs/tags/")) {
+      if (!grant || grant.status !== "active") {
+        res.json({ ok: true, ignored: true, reason: "Tag push — no active vesting grant for this repo" });
+        return;
+      }
+      if ((grant.countMode ?? "pushes") !== "releases") {
+        res.json({
+          ok: true,
+          ignored: true,
+          reason: `Tag push ignored — ${repoFullName} counts pushes, not releases`,
+        });
+        return;
+      }
+      console.log(`[webhook] release tag on ${repoFullName} — evaluating`);
+      const result = await processReleaseForGrant(grant, payload);
+      const headSha = pushHeadSha(payload);
+      if (!result.accepted && !result.pending) {
+        await resolveShipReport(repoFullName, headSha, {
+          kind: "rejected",
+          reason: result.reason,
+        });
+      } else if (result.accepted) {
+        const releaseTxHash =
+          result.release && result.release.triggered ? result.release.txHash : undefined;
+        const reward = result.reward;
+        if (releaseTxHash || reward?.paid) {
+          await recordPushSettlement(repoFullName, headSha, {
+            ...(releaseTxHash ? { releaseTxHash } : {}),
+            ...(result.release && result.release.triggered && result.release.milestone !== undefined
+              ? { milestone: result.release.milestone }
+              : {}),
+            ...(reward?.paid
+              ? { rewardTxHash: reward.txHash, rewardRecipient: reward.recipient, rewardAmount: reward.amount }
+              : {}),
+          });
+        }
+        await resolveShipReport(repoFullName, headSha, {
+          kind: "counted",
+          reason: result.reason,
+          ...(result.verifiedPushCount !== undefined
+            ? { verifiedPushCount: result.verifiedPushCount }
+            : {}),
+          ...(releaseTxHash ? { releaseTxHash } : {}),
+          ...(result.release && result.release.triggered && result.release.milestone !== undefined
+            ? { milestone: result.release.milestone }
+            : {}),
+          ...(reward?.paid
+            ? { rewardTxHash: reward.txHash, rewardRecipient: reward.recipient, rewardAmount: reward.amount }
+            : {}),
+        });
+      }
+      if (!result.accepted) {
+        console.log(
+          result.pending
+            ? `[webhook] release pending swarm review: ${result.reason}`
+            : `[webhook] release rejected: ${result.reason}`,
+        );
+        res.json({
+          ok: true,
+          accepted: false,
+          ...(result.pending ? { pending: true } : {}),
+          reason: result.reason,
+          ...(result.swarm ? { swarm: result.swarm } : {}),
+          ...(result.ci ? { ci: result.ci } : {}),
+          ...(result.releaseEvent ? { releaseEvent: result.releaseEvent } : {}),
+        });
+        return;
+      }
+      console.log(
+        `[webhook] release accepted for ${repoFullName}: total verified pushes = ${result.verifiedPushCount}`,
+      );
+      res.json({
+        ok: true,
+        accepted: true,
+        reason: result.reason,
+        verifiedPushCount: result.verifiedPushCount,
+        release: result.release,
+        ...(result.reward ? { reward: result.reward } : {}),
+        ...(result.swarm ? { swarm: result.swarm } : {}),
+        ...(result.ci ? { ci: result.ci } : {}),
+        ...(result.releaseEvent ? { releaseEvent: result.releaseEvent } : {}),
+      });
+      return;
+    }
+
+    const claimResult = await processRepoClaimFromPush(payload);
 
     if (claimResult.processed && !grant) {
       res.json({
@@ -169,6 +258,19 @@ export async function handleWebhook(req: Request, res: Response): Promise<void> 
         accepted: false,
         reason: "Repo claim verification push — not counted toward vesting",
         repoClaim: claimResult.processed ? claimResult : undefined,
+      });
+      return;
+    }
+
+    // Release counting (§36): a releases-mode repo counts release
+    // tags, not branch pushes — a branch push is ignored outright
+    // (not logged as a rejection; it was never a candidate event).
+    if ((grant.countMode ?? "pushes") === "releases") {
+      res.json({
+        ok: true,
+        accepted: false,
+        ignored: true,
+        reason: `Branch push ignored — ${repoFullName} counts releases, not pushes`,
       });
       return;
     }

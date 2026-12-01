@@ -122,6 +122,59 @@ const REPOS = {
       user: { login: "testauthor", type: "User" },
       files: codeFiles("y"),
     },
+    // §36 CI gate: failing check runs on the head SHA (seeded below).
+    52: {
+      number: 52,
+      title: "feat: red CI thing",
+      merged_at: "2026-12-01T12:00:00Z",
+      merge_commit_sha: "52".repeat(20),
+      user: { login: "testauthor", type: "User" },
+      files: codeFiles("cf"),
+    },
+    // §36 CI gate: check runs pending first, flipped to success by
+    // the suite through the /__test control endpoints.
+    53: {
+      number: 53,
+      title: "feat: slow CI thing",
+      merged_at: "2026-12-01T12:05:00Z",
+      merge_commit_sha: "53".repeat(20),
+      user: { login: "testauthor", type: "User" },
+      files: codeFiles("cp"),
+    },
+    // §36 CI gate: no check runs at all (ciStatus "none").
+    54: {
+      number: 54,
+      title: "feat: no CI thing",
+      merged_at: "2026-12-01T12:10:00Z",
+      merge_commit_sha: "54".repeat(20),
+      user: { login: "testauthor", type: "User" },
+      files: codeFiles("cn"),
+    },
+    // §36 reputation cases.
+    55: {
+      number: 55,
+      title: "feat: reputation case one",
+      merged_at: "2026-12-01T12:15:00Z",
+      merge_commit_sha: "55".repeat(20),
+      user: { login: "testauthor", type: "User" },
+      files: codeFiles("r1"),
+    },
+    56: {
+      number: 56,
+      title: "feat: reputation case two",
+      merged_at: "2026-12-01T12:20:00Z",
+      merge_commit_sha: "56".repeat(20),
+      user: { login: "testauthor", type: "User" },
+      files: codeFiles("r2"),
+    },
+    57: {
+      number: 57,
+      title: "feat: reputation case three",
+      merged_at: "2026-12-01T12:25:00Z",
+      merge_commit_sha: "57".repeat(20),
+      user: { login: "testauthor", type: "User" },
+      files: codeFiles("r3"),
+    },
   },
   "testowner/nogrant": {
     44: {
@@ -143,6 +196,61 @@ const REPOS = {
   },
 };
 
+// §36 CI gate fixtures: check runs + combined statuses per
+// (repo, sha). Suites mutate them through the /__test control
+// endpoints (pending -> success flip, timeout seeding).
+const CHECK_RUNS = new Map([
+  [
+    `testowner/testrepo@${"52".repeat(20)}`,
+    [
+      { id: 1, name: "unit-tests", status: "completed", conclusion: "failure" },
+      { id: 2, name: "lint", status: "completed", conclusion: "success" },
+    ],
+  ],
+  [
+    `testowner/testrepo@${"53".repeat(20)}`,
+    [{ id: 3, name: "build", status: "in_progress", conclusion: null }],
+  ],
+  [
+    `testowner/testrepo@${"58".repeat(20)}`,
+    [{ id: 4, name: "slow-suite", status: "queued", conclusion: null }],
+  ],
+]);
+const COMBINED_STATUS = new Map();
+
+// §36 release fixtures for testowner/relrepo: semver tags, their
+// commits, reachability compares (vs main) and diff compares
+// (previous counted release -> tag).
+const REL_V100 = "a1".repeat(20);
+const REL_V110 = "b1".repeat(20);
+const REL_V120 = "c1".repeat(20);
+const REL_OFFBRANCH = "d1".repeat(20);
+const REL_TAGS = {
+  "testowner/relrepo": {
+    "v1.0.0": REL_V100,
+    "v1.1.0": REL_V110,
+    "v1.2.0": REL_V120,
+    "v9.9.9": REL_OFFBRANCH,
+  },
+};
+const REL_COMMITS = {
+  [REL_V100]: { sha: REL_V100, parents: [], files: codeFiles("ra") },
+  [REL_V110]: { sha: REL_V110, parents: [{ sha: REL_V100 }], files: codeFiles("rb") },
+  [REL_V120]: { sha: REL_V120, parents: [{ sha: REL_V110 }], files: codeFiles("rc") },
+  [REL_OFFBRANCH]: { sha: REL_OFFBRANCH, parents: [], files: codeFiles("ro") },
+};
+const REL_COMPARES = {
+  [`${REL_V100}...main`]: { status: "ahead", files: [] },
+  [`${REL_V110}...main`]: { status: "ahead", files: [] },
+  [`${REL_V120}...main`]: { status: "ahead", files: [] },
+  [`${REL_OFFBRANCH}...main`]: { status: "diverged", files: [] },
+  [`${REL_V100}...${REL_V110}`]: { status: "ahead", files: codeFiles("rb") },
+  [`${REL_V110}...${REL_V120}`]: { status: "ahead", files: codeFiles("rc") },
+  // v1.2.0 diffed straight from v1.0.0 (v1.1.0 not yet counted when
+  // the tag lands — the resolver diffs from the last COUNTED tag).
+  [`${REL_V100}...${REL_V120}`]: { status: "ahead", files: codeFiles("rbc") },
+};
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://fixture.local");
   const path = url.pathname;
@@ -153,9 +261,17 @@ const server = http.createServer((req, res) => {
     console.log(`[fixture] ${req.method} ${path} -> ${code}`);
   };
 
-  // Drain request bodies (access-token POST) before responding.
-  req.on("data", () => {});
+  // Collect request bodies (access-token POST ignores them; the
+  // /__test control endpoints parse them).
+  const bodyChunks = [];
+  req.on("data", (chunk) => bodyChunks.push(chunk));
   req.on("end", () => {
+    let reqBody = {};
+    try {
+      reqBody = JSON.parse(Buffer.concat(bodyChunks).toString("utf8") || "{}");
+    } catch {
+      reqBody = {};
+    }
     if (req.method === "POST" && path === `/app/installations/${INSTALLATION_ID}/access_tokens`) {
       return send(201, {
         token: "fixture-installation-token",
@@ -197,6 +313,62 @@ const server = http.createServer((req, res) => {
       if (prMatch[4]) return send(200, pr.files);
       const { files, ...meta } = pr;
       return send(200, meta);
+    }
+    // §36 test controls: mutate CI fixture state mid-run.
+    if (req.method === "POST" && path === "/__test/check-runs") {
+      CHECK_RUNS.set(`${reqBody.repo}@${String(reqBody.sha).toLowerCase()}`, reqBody.runs ?? []);
+      return send(200, { ok: true });
+    }
+    if (req.method === "POST" && path === "/__test/status") {
+      COMBINED_STATUS.set(`${reqBody.repo}@${String(reqBody.sha).toLowerCase()}`, {
+        state: reqBody.state ?? "success",
+        statuses: reqBody.statuses ?? [],
+      });
+      return send(200, { ok: true });
+    }
+    // §36 Checks API.
+    const checkRunsMatch = path.match(/^\/repos\/([^/]+)\/([^/]+)\/commits\/([^/]+)\/check-runs$/);
+    if (req.method === "GET" && checkRunsMatch) {
+      const runs =
+        CHECK_RUNS.get(`${checkRunsMatch[1]}/${checkRunsMatch[2]}@${checkRunsMatch[3].toLowerCase()}`) ??
+        [];
+      return send(200, { total_count: runs.length, check_runs: runs });
+    }
+    const statusMatch = path.match(/^\/repos\/([^/]+)\/([^/]+)\/commits\/([^/]+)\/status$/);
+    if (req.method === "GET" && statusMatch) {
+      const entry = COMBINED_STATUS.get(
+        `${statusMatch[1]}/${statusMatch[2]}@${statusMatch[3].toLowerCase()}`,
+      );
+      return send(200, entry ?? { state: "success", statuses: [] });
+    }
+    // §36 release endpoints.
+    const refMatch = path.match(/^\/repos\/([^/]+)\/([^/]+)\/git\/ref\/(.+)$/);
+    if (req.method === "GET" && refMatch) {
+      // Octokit URL-encodes the ref ("tags%2Fv1.1.0").
+      const ref = decodeURIComponent(refMatch[3]);
+      const tagName = ref.replace(/^tags\//, "");
+      const sha = REL_TAGS[`${refMatch[1]}/${refMatch[2]}`]?.[tagName];
+      if (!sha) return send(404, { message: "Not Found" });
+      return send(200, {
+        ref: `refs/tags/${tagName}`,
+        object: { sha, type: "commit" },
+      });
+    }
+    const tagObjMatch = path.match(/^\/repos\/([^/]+)\/([^/]+)\/git\/tags\/([^/]+)$/);
+    if (req.method === "GET" && tagObjMatch) {
+      return send(404, { message: "Not Found" }); // fixture tags point straight at commits
+    }
+    const compareMatch = path.match(/^\/repos\/([^/]+)\/([^/]+)\/compare\/(.+)\.\.\.(.+)$/);
+    if (req.method === "GET" && compareMatch) {
+      const entry = REL_COMPARES[`${compareMatch[3]}...${compareMatch[4]}`];
+      if (!entry) return send(404, { message: "Not Found" });
+      return send(200, { status: entry.status, files: entry.files, total_commits: 1, commits: [] });
+    }
+    const commitMatch = path.match(/^\/repos\/([^/]+)\/([^/]+)\/commits\/([^/]+)$/);
+    if (req.method === "GET" && commitMatch) {
+      const commit = REL_COMMITS[commitMatch[3].toLowerCase()];
+      if (!commit) return send(404, { message: "Not Found" });
+      return send(200, commit);
     }
     return send(404, { message: `fixture: no route for ${req.method} ${path}` });
   });

@@ -15,6 +15,12 @@ import {
   type SwarmLogInfo,
   type VerifyResult,
 } from "./pushVerifier";
+import { evaluateCiGate, type CiStatus } from "./ciChecks";
+import {
+  parseSemverTag,
+  resolveReleaseEvent,
+  saveLastCountedRelease,
+} from "./releaseVerifier";
 import { writePushCheckpoint } from "../lib/recount";
 import { resolveMergedPrCredit, type MergedPrCredit } from "./prCredit";
 import {
@@ -38,8 +44,11 @@ import {
   listPendingPushRefs,
   noteSwarmWindow,
   noteSwarmCounted,
+  noteCiOutcome,
+  markReviewOutcomes,
   quorumReviewers,
   recordCountedFingerprint,
+  SWARM_REVIEW_WINDOW_MS,
   type QuorumStatus,
   type SwarmCountPath,
   type SwarmPendingPush,
@@ -73,6 +82,10 @@ export type PushProcessResult = {
     windowExpiresAt?: number;
     reviewerRewards?: ReviewerRewardOutcome[];
   };
+  /** CI gate outcome (§36), when the gate was consulted. */
+  ci?: { status: CiStatus; failingChecks?: string[] };
+  /** Release identity (§36), when the counted event was a release tag. */
+  releaseEvent?: { tag: string; version: string };
 };
 
 type EvaluatedPush =
@@ -92,6 +105,8 @@ type EvaluatedPush =
       /** Swarm path the push counted through (grant path only). */
       countPath?: SwarmCountPath;
       quorum?: QuorumStatus;
+      /** CI gate stamp (§36), when the gate was consulted inline. */
+      ci?: { status: CiStatus; failingChecks?: string[] };
     };
 
 /** The swarm gate's three outcomes for a verifier-accepted push. */
@@ -145,8 +160,27 @@ async function evaluateAndRecordPush(args: {
     effectivePayload: PushPayload;
     verifyResult: Extract<VerifyResult, { accepted: true }>;
   }) => Promise<SwarmGateOutcome>;
+  /**
+   * Pre-resolved credit (§36, release counting): when provided, PR
+   * resolution is skipped and this credit (the release's tagger +
+   * fingerprint + real diff lines, shaped as a PR credit) is used.
+   */
+  prCreditOverride?: MergedPrCredit | null;
+  /** Release credit to store on a pending record (§36). */
+  releaseCredit?: SwarmPendingPush["releaseCredit"];
+  /**
+   * CI gate (§36): when provided, the counted-candidate event is
+   * checked against the repo's GitHub check runs at settlement —
+   * after the swarm gate clears it, before the atomic claim.
+   */
+  ciGate?: { installationId?: number };
+  /** Release tag name (§36): stamps the log entry as a release event. */
+  eventTag?: string;
 }): Promise<EvaluatedPush> {
   const { repoId, payload } = args;
+  const eventStamp = args.eventTag
+    ? { event: { kind: "release" as const, tag: args.eventTag } }
+    : {};
 
   // Ship PR-credit (§8): a merged PR is evaluated on the PR's own diff/author
   // and normalised to a single commit, so one merge counts at most once.
@@ -154,7 +188,13 @@ async function evaluateAndRecordPush(args: {
   let prCredit: MergedPrCredit | null = null;
   let effectivePayload = payload;
   let linesOverride: number | undefined;
-  if (args.platform === "github") {
+  if (args.prCreditOverride !== undefined) {
+    prCredit = args.prCreditOverride;
+    if (prCredit) {
+      effectivePayload = prCredit.payload;
+      linesOverride = prCredit.linesChanged;
+    }
+  } else if (args.platform === "github") {
     prCredit = await resolveMergedPrCredit(args.repoFullName, payload, args.installationId);
     if (prCredit) {
       effectivePayload = prCredit.payload;
@@ -170,7 +210,7 @@ async function evaluateAndRecordPush(args: {
   });
 
   if (!verifyResult.accepted) {
-    await recordRejectedPush(repoId, effectivePayload, verifyResult);
+    await recordRejectedPush(repoId, effectivePayload, verifyResult, eventStamp);
     return { accepted: false, reason: verifyResult.reason };
   }
 
@@ -202,7 +242,7 @@ async function evaluateAndRecordPush(args: {
           reason: gate.reason,
           linesEstimate: verifyResult.linesEstimate,
         },
-        swarmInfo ? { swarm: swarmInfo } : undefined,
+        { ...(swarmInfo ? { swarm: swarmInfo } : {}), ...eventStamp },
       );
       return { accepted: false, reason: gate.reason };
     }
@@ -218,10 +258,96 @@ async function evaluateAndRecordPush(args: {
     swarmCountPath = gate.countPath;
   }
 
+  // CI gate (§36): the swarm gate has cleared this event to count;
+  // before the claim records it, the repo's own CI gets its say. A
+  // red CI rejects the event outright (recorded like a verifier
+  // rejection, CI evidence stamped on). A still-running CI PARKS the
+  // event in a pending record — the settler re-evaluates it on later
+  // sweeps, exactly like an open review window.
+  let ciStamp: { status: CiStatus; failingChecks?: string[] } | undefined;
+  if (args.ciGate) {
+    const headSha = effectiveHeadSha(effectivePayload);
+    const ci = await evaluateCiGate({
+      repoFullName: args.repoFullName,
+      installationId: args.ciGate.installationId,
+      headSha,
+      windowOpenedAt: swarmInfo?.windowOpenedAt ?? Date.now(),
+    });
+    await noteCiOutcome(args.repoFullName, headSha, ci.ciStatus, ci.failingChecks).catch(
+      () => {},
+    );
+    if (ci.state === "fail") {
+      await recordRejectedPush(
+        repoId,
+        effectivePayload,
+        { accepted: false, reason: ci.reason, linesEstimate: verifyResult.linesEstimate },
+        {
+          ...(swarmInfo ? { swarm: swarmInfo } : {}),
+          ci: { status: "fail", failingChecks: ci.failingChecks },
+          ...eventStamp,
+        },
+      );
+      return { accepted: false, reason: ci.reason };
+    }
+    if (ci.state === "pending") {
+      const now = Date.now();
+      const pendingPush: SwarmPendingPush = {
+        repo: args.repoFullName,
+        repoId,
+        headSha,
+        payload: effectivePayload,
+        prCredit: args.releaseCredit
+          ? null
+          : prCredit
+            ? (({ payload: _payload, ...rest }) => rest)(prCredit)
+            : null,
+        ...(args.releaseCredit ? { releaseCredit: args.releaseCredit } : {}),
+        verifyReason: verifyResult.reason,
+        linesEstimate: verifyResult.linesEstimate,
+        platform: args.platform,
+        ...(args.bypassCooldown ? { bypassCooldown: true } : {}),
+        ...(args.bypassDailyCap ? { bypassDailyCap: true } : {}),
+        windowOpenedAt: swarmInfo?.windowOpenedAt ?? now,
+        windowExpiresAt: swarmInfo?.windowExpiresAt ?? now + SWARM_REVIEW_WINDOW_MS,
+        storedAt: new Date().toISOString(),
+      };
+      await savePendingPush(pendingPush);
+      await noteSwarmWindow(
+        args.repoFullName,
+        headSha,
+        pendingPush.windowOpenedAt,
+        pendingPush.windowExpiresAt,
+      );
+      return {
+        accepted: false,
+        pending: true,
+        reason:
+          `CI checks still pending for ${headSha.slice(0, 7)} — settlement deferred ` +
+          `until they conclude (or 24h from window open)`,
+        pendingPush,
+        quorum: swarmQuorum ?? {
+          required: 0,
+          passCount: 0,
+          passWeight: 0,
+          failCount: 0,
+          duplicateFlagged: false,
+          met: false,
+          blocked: false,
+        },
+      };
+    }
+    ciStamp = {
+      status: ci.ciStatus,
+      ...(ci.failingChecks.length ? { failingChecks: ci.failingChecks } : {}),
+    };
+  }
+
   const claim = await recordVerifiedPush(repoId, effectivePayload, verifyResult, {
     ...(args.bypassCooldown ? { bypassCooldown: true } : {}),
     ...(args.bypassDailyCap ? { bypassDailyCap: true } : {}),
     ...(swarmInfo ? { swarm: swarmInfo } : {}),
+    ...(ciStamp ? { ci: ciStamp } : {}),
+    ...eventStamp,
   });
   if ("conflict" in claim) {
     // Lost the atomic claim. "duplicate": a concurrent delivery of
@@ -237,11 +363,16 @@ async function evaluateAndRecordPush(args: {
         : claim.conflict === "daily-cap"
           ? "Daily cap reached by a concurrent push (atomic claim)"
           : "Cooldown window claimed by a concurrent push (atomic claim)";
-    await recordRejectedPush(repoId, effectivePayload, {
-      accepted: false,
-      reason,
-      linesEstimate: verifyResult.linesEstimate,
-    });
+    await recordRejectedPush(
+      repoId,
+      effectivePayload,
+      {
+        accepted: false,
+        reason,
+        linesEstimate: verifyResult.linesEstimate,
+      },
+      eventStamp,
+    );
     return { accepted: false, reason };
   }
   return {
@@ -251,6 +382,7 @@ async function evaluateAndRecordPush(args: {
     prCredit,
     ...(swarmCountPath ? { countPath: swarmCountPath } : {}),
     ...(swarmQuorum ? { quorum: swarmQuorum } : {}),
+    ...(ciStamp ? { ci: ciStamp } : {}),
   };
 }
 
@@ -316,6 +448,8 @@ async function afterCountedPush(
     effectivePayload: PushPayload;
     countPath: SwarmCountPath;
     quorum?: QuorumStatus;
+    /** Release identity (§36) when the counted event was a release tag. */
+    release?: { tag: string; version: string };
   },
 ): Promise<PushProcessResult> {
   const repoId = grant.repoId;
@@ -417,6 +551,23 @@ async function afterCountedPush(
   }
   await noteSwarmCounted(grant.repoFullName, headSha, args.countPath);
 
+  // Reviewer reputation (§36): a push that counted THROUGH the swarm
+  // marks its reviews — PASS reviewers upheld, any FAIL contradicted.
+  // Fallback counts mark nothing (the swarm did not decide them).
+  if (args.countPath === "swarm") {
+    await markReviewOutcomes(grant.repoFullName, headSha, "swarm").catch((err) =>
+      console.warn("[processPush] reviewer outcome marking failed (ignored):", err),
+    );
+  }
+
+  // Release counting (§36): a counted release becomes the next
+  // release's diff base for this repo.
+  if (args.release) {
+    await saveLastCountedRelease(repoId, { tag: args.release.tag, sha: headSha }).catch(
+      (err) => console.warn("[processPush] last-counted-release write failed (ignored):", err),
+    );
+  }
+
   // Checkpoint AFTER the counted fingerprint entered the registry, so
   // the snapshot's registry digest covers this push too.
   await checkpointQuietly(repoId, grant.repoFullName, args.verifiedPushCount);
@@ -427,12 +578,13 @@ async function afterCountedPush(
     verifiedPushCount: args.verifiedPushCount,
     release,
     feeRelease,
-    ...prCreditSummary(args.prCredit),
+    ...(args.release ? { releaseEvent: args.release } : prCreditSummary(args.prCredit)),
     ...(reward ? { reward } : {}),
     swarm: {
       quorum: args.quorum ?? {
         required: 0,
         passCount: 0,
+        passWeight: 0,
         failCount: 0,
         duplicateFlagged: false,
         met: true,
@@ -457,6 +609,7 @@ function swarmLogInfo(args: {
     required: true,
     ...(args.fingerprint ? { fingerprint: args.fingerprint } : {}),
     passCount: args.quorum.passCount,
+    passWeight: args.quorum.passWeight,
     failCount: args.quorum.failCount,
     duplicateFlagged: args.quorum.duplicateFlagged,
     met: args.met,
@@ -482,9 +635,27 @@ export async function resolvePendingPush(
   const repoId = grant.repoId;
   const headSha = pending.headSha;
   const payload = pending.payload;
+  const releaseInfo = pending.releaseCredit
+    ? { tag: pending.releaseCredit.tag, version: pending.releaseCredit.version }
+    : undefined;
+  const eventStamp = releaseInfo
+    ? { event: { kind: "release" as const, tag: releaseInfo.tag } }
+    : {};
   const prCredit: MergedPrCredit | null = pending.prCredit
     ? ({ ...pending.prCredit, payload } as unknown as MergedPrCredit)
-    : null;
+    : pending.releaseCredit
+      ? ({
+          prNumber: 0,
+          authorLogin: pending.releaseCredit.authorLogin,
+          authorType: "User",
+          authorIsBot: false,
+          mergeCommitSha: headSha,
+          linesChanged: pending.linesEstimate,
+          fingerprint: pending.releaseCredit.fingerprint,
+          meaningfulFiles: [],
+          payload,
+        } as unknown as MergedPrCredit)
+      : null;
 
   const verdict = await evaluateSwarmWindow({
     repo: grant.repoFullName,
@@ -514,9 +685,16 @@ export async function resolvePendingPush(
           quorum: verdict.quorum,
           met: false,
         }),
+        ...eventStamp,
       },
     );
     await deletePendingPush(grant.repoFullName, headSha);
+    // Reviewer reputation (§36): the veto held — FAIL reviewers are
+    // upheld, PASS reviewers overruled. Marked once, here at the
+    // settlement point (the outcomes record makes it idempotent).
+    await markReviewOutcomes(grant.repoFullName, headSha, "vetoed").catch((err) =>
+      console.warn("[processPush] reviewer outcome marking failed (ignored):", err),
+    );
     // Attestation layer bookkeeping, mirroring the webhook path.
     await resolveShipReport(grant.repoFullName, headSha, {
       kind: "rejected",
@@ -529,8 +707,72 @@ export async function resolvePendingPush(
     };
   }
 
-  // verdict.state === "count": record through the same atomic claim
-  // the webhook path uses, stamping the path the push counted by.
+  // verdict.state === "count": the CI gate (§36) gets its say before
+  // the claim — a red CI rejects the event (recorded, no release, no
+  // reviewer rewards, no reputation marks: the swarm did not fail,
+  // the code did), and a still-running CI keeps the pending record
+  // for the next settler sweep (bounded by 24h from window open,
+  // after which the gate settles it without a CI result).
+  let ciStamp: { status: CiStatus; failingChecks?: string[] } | undefined;
+  if ((grant.platform ?? "github") === "github") {
+    const ci = await evaluateCiGate({
+      repoFullName: grant.repoFullName,
+      installationId: grant.installationId,
+      headSha,
+      windowOpenedAt: pending.windowOpenedAt,
+    });
+    await noteCiOutcome(grant.repoFullName, headSha, ci.ciStatus, ci.failingChecks).catch(
+      () => {},
+    );
+    if (ci.state === "pending") {
+      return {
+        accepted: false,
+        pending: true,
+        reason:
+          `CI checks still pending for ${headSha.slice(0, 7)} — settlement deferred ` +
+          `until they conclude (or 24h from window open)`,
+        swarm: { quorum: verdict.quorum, windowExpiresAt: verdict.windowExpiresAt },
+        ci: { status: ci.ciStatus },
+      };
+    }
+    if (ci.state === "fail") {
+      await recordRejectedPush(
+        repoId,
+        payload,
+        { accepted: false, reason: ci.reason, linesEstimate: pending.linesEstimate },
+        {
+          swarm: swarmLogInfo({
+            fingerprint: prCredit?.fingerprint,
+            quorum: verdict.quorum,
+            met: true,
+            countPath: verdict.countPath,
+            windowOpenedAt: verdict.windowOpenedAt,
+            windowExpiresAt: verdict.windowExpiresAt,
+          }),
+          ci: { status: "fail", failingChecks: ci.failingChecks },
+          ...eventStamp,
+        },
+      );
+      await deletePendingPush(grant.repoFullName, headSha);
+      await resolveShipReport(grant.repoFullName, headSha, {
+        kind: "rejected",
+        reason: ci.reason,
+      });
+      return {
+        accepted: false,
+        reason: ci.reason,
+        swarm: { quorum: verdict.quorum },
+        ci: { status: "fail", failingChecks: ci.failingChecks },
+      };
+    }
+    ciStamp = {
+      status: ci.ciStatus,
+      ...(ci.failingChecks.length ? { failingChecks: ci.failingChecks } : {}),
+    };
+  }
+
+  // Record through the same atomic claim the webhook path uses,
+  // stamping the path the push counted by.
   const claim = await recordVerifiedPush(
     repoId,
     payload,
@@ -546,6 +788,8 @@ export async function resolvePendingPush(
         windowOpenedAt: verdict.windowOpenedAt,
         windowExpiresAt: verdict.windowExpiresAt,
       }),
+      ...(ciStamp ? { ci: ciStamp } : {}),
+      ...eventStamp,
     },
   );
   await deletePendingPush(grant.repoFullName, headSha);
@@ -582,6 +826,7 @@ export async function resolvePendingPush(
           windowOpenedAt: verdict.windowOpenedAt,
           windowExpiresAt: verdict.windowExpiresAt,
         }),
+        ...eventStamp,
       },
     );
     return { accepted: false, reason, swarm: { quorum: verdict.quorum } };
@@ -594,7 +839,9 @@ export async function resolvePendingPush(
     effectivePayload: payload,
     countPath: verdict.countPath,
     quorum: verdict.quorum,
+    ...(releaseInfo ? { release: releaseInfo } : {}),
   });
+  if (ciStamp) counted.ci = ciStamp;
 
   // Attestation layer bookkeeping, mirroring the webhook path: the
   // push counted HERE (settler / review trigger / redelivery), so the
@@ -695,6 +942,107 @@ export async function settlePendingSwarmPushes(): Promise<{
   return { settled, vetoed, stillPending };
 }
 
+type SwarmGateFn = NonNullable<Parameters<typeof evaluateAndRecordPush>[0]["swarmGate"]>;
+
+/**
+ * The mandatory swarm gate as a reusable closure — shared by the
+ * branch-push path and the release-tag path (§36), which differ only
+ * in where the event's author/fingerprint identity comes from.
+ * Swarm review is MANDATORY for every grant (Gregory, 2026-11-26):
+ * there is no launcher opt-in/opt-out. The gate runs after the
+ * verifier and before counting, on every grant event.
+ */
+function buildSwarmGate(args: {
+  grant: GrantRecord;
+  platform: "github" | "gitlawb";
+  bypassCooldown?: boolean;
+  bypassDailyCap?: boolean;
+  onQuorum?: (quorum: QuorumStatus) => void;
+  /** Release events (§36): identity comes from the release credit,
+   *  and the pending record stores it instead of a PR credit. */
+  releaseCredit?: SwarmPendingPush["releaseCredit"];
+}): SwarmGateFn {
+  const { grant } = args;
+  return async ({ prCredit, effectivePayload, verifyResult }) => {
+    const headSha = effectiveHeadSha(effectivePayload);
+    const authorLogin = args.releaseCredit?.authorLogin ?? prCredit?.authorLogin;
+    const fingerprint = args.releaseCredit?.fingerprint ?? prCredit?.fingerprint;
+    const verdict = await evaluateSwarmWindow({
+      repo: grant.repoFullName,
+      headSha,
+      authorLogin,
+      fingerprint,
+    });
+    args.onQuorum?.(verdict.quorum);
+    if (verdict.state === "veto") {
+      return {
+        action: "veto" as const,
+        reason: verdict.reason,
+        quorum: verdict.quorum,
+        swarm: swarmLogInfo({ fingerprint, quorum: verdict.quorum, met: false }),
+      };
+    }
+    if (verdict.state === "count") {
+      return {
+        action: "count" as const,
+        countPath: verdict.countPath,
+        quorum: verdict.quorum,
+        swarm: swarmLogInfo({
+          fingerprint,
+          quorum: verdict.quorum,
+          met: true,
+          countPath: verdict.countPath,
+          windowOpenedAt: verdict.windowOpenedAt,
+          windowExpiresAt: verdict.windowExpiresAt,
+        }),
+      };
+    }
+    // Pending: the review window opens at THIS verifier pass. Store
+    // everything settlement needs so the push can finalise without
+    // a webhook redelivery (settler / review-triggered resolution).
+    const pendingPush: SwarmPendingPush = {
+      repo: grant.repoFullName,
+      repoId: grant.repoId,
+      headSha,
+      payload: effectivePayload,
+      prCredit: args.releaseCredit
+        ? null
+        : prCredit
+          ? (({ payload: _payload, ...rest }) => rest)(prCredit)
+          : null,
+      ...(args.releaseCredit ? { releaseCredit: args.releaseCredit } : {}),
+      verifyReason: verifyResult.reason,
+      linesEstimate: verifyResult.linesEstimate,
+      platform: args.platform,
+      ...(args.bypassCooldown ? { bypassCooldown: true } : {}),
+      ...(args.bypassDailyCap ? { bypassDailyCap: true } : {}),
+      windowOpenedAt: verdict.windowOpenedAt,
+      windowExpiresAt: verdict.windowExpiresAt,
+      storedAt: new Date().toISOString(),
+    };
+    await savePendingPush(pendingPush);
+    await noteSwarmWindow(
+      grant.repoFullName,
+      headSha,
+      verdict.windowOpenedAt,
+      verdict.windowExpiresAt,
+    );
+    return {
+      action: "pending" as const,
+      reason: verdict.reason,
+      quorum: verdict.quorum,
+      pendingPush,
+      swarm: swarmLogInfo({
+        fingerprint,
+        quorum: verdict.quorum,
+        met: false,
+        windowOpenedAt: verdict.windowOpenedAt,
+        windowExpiresAt: verdict.windowExpiresAt,
+      }),
+    };
+  };
+}
+
 /** Shared push → verify → count → optional release flow (webhook + dev simulate). */
 export async function processPushForGrant(
   grant: GrantRecord,
@@ -725,86 +1073,18 @@ export async function processPushForGrant(
     platform,
     bypassCooldown: options?.bypassCooldown,
     bypassDailyCap: options?.bypassDailyCap,
-    // Swarm review is MANDATORY for every grant (Gregory, 2026-11-26):
-    // there is no launcher opt-in/opt-out. The gate runs after the
-    // verifier and before counting, on every grant push.
-    swarmGate: async ({ prCredit, effectivePayload, verifyResult }) => {
-      const headSha = effectiveHeadSha(effectivePayload);
-      const verdict = await evaluateSwarmWindow({
-        repo: grant.repoFullName,
-        headSha,
-        authorLogin: prCredit?.authorLogin,
-        fingerprint: prCredit?.fingerprint,
-      });
-      swarmQuorum = verdict.quorum;
-      if (verdict.state === "veto") {
-        return {
-          action: "veto" as const,
-          reason: verdict.reason,
-          quorum: verdict.quorum,
-          swarm: swarmLogInfo({
-            fingerprint: prCredit?.fingerprint,
-            quorum: verdict.quorum,
-            met: false,
-          }),
-        };
-      }
-      if (verdict.state === "count") {
-        return {
-          action: "count" as const,
-          countPath: verdict.countPath,
-          quorum: verdict.quorum,
-          swarm: swarmLogInfo({
-            fingerprint: prCredit?.fingerprint,
-            quorum: verdict.quorum,
-            met: true,
-            countPath: verdict.countPath,
-            windowOpenedAt: verdict.windowOpenedAt,
-            windowExpiresAt: verdict.windowExpiresAt,
-          }),
-        };
-      }
-      // Pending: the review window opens at THIS verifier pass. Store
-      // everything settlement needs so the push can finalise without
-      // a webhook redelivery (settler / review-triggered resolution).
-      const pendingPush: SwarmPendingPush = {
-        repo: grant.repoFullName,
-        repoId,
-        headSha,
-        payload: effectivePayload,
-        prCredit: prCredit
-          ? (({ payload: _payload, ...rest }) => rest)(prCredit)
-          : null,
-        verifyReason: verifyResult.reason,
-        linesEstimate: verifyResult.linesEstimate,
-        platform,
-        ...(options?.bypassCooldown ? { bypassCooldown: true } : {}),
-        ...(options?.bypassDailyCap ? { bypassDailyCap: true } : {}),
-        windowOpenedAt: verdict.windowOpenedAt,
-        windowExpiresAt: verdict.windowExpiresAt,
-        storedAt: new Date().toISOString(),
-      };
-      await savePendingPush(pendingPush);
-      await noteSwarmWindow(
-        grant.repoFullName,
-        headSha,
-        verdict.windowOpenedAt,
-        verdict.windowExpiresAt,
-      );
-      return {
-        action: "pending" as const,
-        reason: verdict.reason,
-        quorum: verdict.quorum,
-        pendingPush,
-        swarm: swarmLogInfo({
-          fingerprint: prCredit?.fingerprint,
-          quorum: verdict.quorum,
-          met: false,
-          windowOpenedAt: verdict.windowOpenedAt,
-          windowExpiresAt: verdict.windowExpiresAt,
-        }),
-      };
-    },
+    // CI gate (§36): GitHub-platform grants only — the gate reads
+    // GitHub check runs for the head SHA at settlement.
+    ...(platform === "github" ? { ciGate: { installationId: grant.installationId } } : {}),
+    swarmGate: buildSwarmGate({
+      grant,
+      platform,
+      bypassCooldown: options?.bypassCooldown,
+      bypassDailyCap: options?.bypassDailyCap,
+      onQuorum: (q) => {
+        swarmQuorum = q;
+      },
+    }),
   });
 
   if (!evaluated.accepted) {
@@ -826,7 +1106,7 @@ export async function processPushForGrant(
     };
   }
 
-  return afterCountedPush(grant, {
+  const counted = await afterCountedPush(grant, {
     reason: evaluated.reason,
     verifiedPushCount: evaluated.verifiedPushCount,
     prCredit: evaluated.prCredit,
@@ -837,6 +1117,177 @@ export async function processPushForGrant(
     countPath: evaluated.countPath ?? "swarm",
     quorum: evaluated.quorum ?? swarmQuorum,
   });
+  if (evaluated.ci) counted.ci = evaluated.ci;
+  return counted;
+}
+
+/**
+ * Release-tag flow (§36): a semver tag push on a releases-mode repo.
+ * The tag is resolved against the GitHub API (semver shape, peeled
+ * commit, reachability from the production branch, real diff vs the
+ * previous counted release), normalised into the same single-commit
+ * payload shape a merged PR produces, and run through the SAME
+ * evaluate → swarm gate → CI gate → atomic claim pipeline as a push.
+ * The repo counter advances by one per counted release; grant maths
+ * (V2 grant-relative, V3 repo-total) never sees the difference.
+ */
+export async function processReleaseForGrant(
+  grant: GrantRecord,
+  payload: PushPayload,
+): Promise<PushProcessResult> {
+  const repoId = grant.repoId;
+  const tagName = payload.ref.replace("refs/tags/", "");
+  const parsed = parseSemverTag(tagName);
+  if (!parsed) {
+    return {
+      accepted: false,
+      reason: `Tag "${tagName}" is not a semver release tag — not counted`,
+    };
+  }
+
+  // A redelivery of a tag whose release is already inside its review
+  // window re-evaluates ONLY the gate (same rule as pushes).
+  const rawAfter = payload.after?.toLowerCase();
+  if (rawAfter) {
+    const pending = await loadPendingPush(grant.repoFullName, rawAfter);
+    if (pending) return resolvePendingPush(grant, pending);
+  }
+
+  const resolved = await resolveReleaseEvent({
+    repoFullName: grant.repoFullName,
+    repoId,
+    tagName,
+    payloadAfter: payload.after,
+    installationId: grant.installationId,
+  });
+  if (!resolved.ok) {
+    if (resolved.recordable) {
+      const sha = (resolved.tagSha ?? rawAfter ?? "").toLowerCase();
+      if (sha) {
+        const skeleton: PushPayload = {
+          ref: `refs/heads/${resolved.branch ?? "main"}`,
+          forced: false,
+          after: sha,
+          commits: [
+            {
+              id: sha,
+              message: `Release ${tagName}`,
+              added: [],
+              removed: [],
+              modified: [],
+              timestamp: new Date().toISOString(),
+            },
+          ],
+          repository: payload.repository,
+          pusher: payload.pusher,
+          sender: payload.sender,
+        };
+        await recordRejectedPush(
+          repoId,
+          skeleton,
+          { accepted: false, reason: resolved.reason, linesEstimate: 0 },
+          { event: { kind: "release", tag: tagName } },
+        ).catch(() => {});
+      }
+    }
+    return { accepted: false, reason: resolved.reason };
+  }
+
+  const senderLogin = payload.sender?.login ?? payload.pusher?.name ?? "unknown";
+  const added = resolved.files.filter((f) => f.status === "added").map((f) => f.filename);
+  const removed = resolved.files.filter((f) => f.status === "removed").map((f) => f.filename);
+  const modified = resolved.files
+    .filter((f) => f.status !== "added" && f.status !== "removed")
+    .map((f) => f.filename);
+  const normalized: PushPayload = {
+    ref: `refs/heads/${resolved.branch}`,
+    forced: false,
+    after: resolved.tagSha,
+    commits: [
+      {
+        id: resolved.tagSha,
+        message: `Release ${resolved.tagName}`,
+        added,
+        removed,
+        modified,
+        timestamp: new Date().toISOString(),
+      },
+    ],
+    repository: payload.repository,
+    pusher: { name: senderLogin },
+    sender: { login: senderLogin, type: payload.sender?.type ?? "User" },
+  };
+  const releaseCredit: NonNullable<SwarmPendingPush["releaseCredit"]> = {
+    tag: resolved.tagName,
+    version: resolved.version,
+    authorLogin: senderLogin,
+    fingerprint: resolved.fingerprint,
+  };
+  const credit: MergedPrCredit = {
+    prNumber: 0,
+    authorLogin: senderLogin,
+    authorType: payload.sender?.type ?? "User",
+    authorIsBot: payload.sender?.type === "Bot" || senderLogin.endsWith("[bot]"),
+    mergeCommitSha: resolved.tagSha,
+    linesChanged: resolved.linesChanged,
+    fingerprint: resolved.fingerprint,
+    meaningfulFiles: resolved.files.map((f) => ({ filename: f.filename, status: f.status })),
+    payload: normalized,
+  };
+
+  let swarmQuorum: QuorumStatus | undefined;
+  const evaluated = await evaluateAndRecordPush({
+    repoId,
+    repoFullName: grant.repoFullName,
+    payload: normalized,
+    installationId: grant.installationId,
+    platform: "github",
+    prCreditOverride: credit,
+    releaseCredit,
+    eventTag: resolved.tagName,
+    ciGate: { installationId: grant.installationId },
+    swarmGate: buildSwarmGate({
+      grant,
+      platform: "github",
+      releaseCredit,
+      onQuorum: (q) => {
+        swarmQuorum = q;
+      },
+    }),
+  });
+
+  if (!evaluated.accepted) {
+    if ("pending" in evaluated && evaluated.pending) {
+      return {
+        accepted: false,
+        pending: true,
+        reason: evaluated.reason,
+        swarm: {
+          quorum: evaluated.quorum,
+          windowExpiresAt: evaluated.pendingPush.windowExpiresAt,
+        },
+        releaseEvent: { tag: resolved.tagName, version: resolved.version },
+      };
+    }
+    return {
+      accepted: false,
+      reason: evaluated.reason,
+      ...(swarmQuorum ? { swarm: { quorum: swarmQuorum } } : {}),
+      releaseEvent: { tag: resolved.tagName, version: resolved.version },
+    };
+  }
+
+  const counted = await afterCountedPush(grant, {
+    reason: evaluated.reason,
+    verifiedPushCount: evaluated.verifiedPushCount,
+    prCredit: evaluated.prCredit,
+    effectivePayload: normalized,
+    countPath: evaluated.countPath ?? "swarm",
+    quorum: evaluated.quorum ?? swarmQuorum,
+    release: { tag: resolved.tagName, version: resolved.version },
+  });
+  if (evaluated.ci) counted.ci = evaluated.ci;
+  return counted;
 }
 
 /**

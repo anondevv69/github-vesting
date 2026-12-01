@@ -133,6 +133,45 @@ const CASES = {
     added: codeFiles("y", 11),
     modified: [],
   },
+  // §36 CI-gate suite cases: PRs #52 (red CI) / #53 (slow CI) /
+  // #54 (no CI). Fixture check runs keyed by these SHAs.
+  swarm52: {
+    after: "52".repeat(20),
+    message: "feat: red CI thing (#52)",
+    added: codeFiles("cf", 11),
+    modified: [],
+  },
+  swarm53: {
+    after: "53".repeat(20),
+    message: "feat: slow CI thing (#53)",
+    added: codeFiles("cp", 11),
+    modified: [],
+  },
+  swarm54: {
+    after: "54".repeat(20),
+    message: "feat: no CI thing (#54)",
+    added: codeFiles("cn", 11),
+    modified: [],
+  },
+  // §36 reputation suite cases: PRs #55/#56/#57.
+  swarm55: {
+    after: "55".repeat(20),
+    message: "feat: reputation case one (#55)",
+    added: codeFiles("r1", 11),
+    modified: [],
+  },
+  swarm56: {
+    after: "56".repeat(20),
+    message: "feat: reputation case two (#56)",
+    added: codeFiles("r2", 11),
+    modified: [],
+  },
+  swarm57: {
+    after: "57".repeat(20),
+    message: "feat: reputation case three (#57)",
+    added: codeFiles("r3", 11),
+    modified: [],
+  },
 };
 
 const c = CASES[process.argv[2]];
