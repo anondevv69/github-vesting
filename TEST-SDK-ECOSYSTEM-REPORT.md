@@ -933,3 +933,42 @@ Regressions vs §33/§35 baselines — all held: swarm-window 0 failures, swarm 
 ### 36.5 Boundaries kept
 
 No behaviour change for existing grants beyond CI/reputation readbacks (every existing grant is pushes-mode; the CI gate's no-CI outcome is a pass; reputation starts every existing reviewer at the reviews they submit from now on). No external sends. Gregory's wallets untouched — all §36 verification ran on Hardhat fixtures. The settler cooldown/daily-cap claim-conflict behaviour (the open production bug from §33, Gregory's decision still pending) is unchanged by this round: the CI gate's deferral is a separate, new pending path and does not alter claim-conflict handling.
+
+## 37. LIVE SMOKE OF THE §36 UPGRADES — releases-mode grant live, CI evidence staged, enrolment boundary proven (2026-12-01)
+
+Run on Gregory's order ("Run the live smoke on a test repo", 2026-12-01 16:45 ET) against the production backend and real GitHub. Test repos and the test token V3S only; the locker/funder was the production oracle wallet; Gregory's Bankr wallet and real POD were never touched. All pushes are as-agent with attribution in the commit messages.
+
+### 37.1 Leg 0 — test reviewer enrolment: BLOCKED at the wallet-link gate (production working as designed)
+
+Two fresh keypairs were generated (keys in `hidden_files/smoke37/reviewers.json`, perms 600): `podsmoke-rev-a` / `0x84Fd38F60B630615906d06C5847c22E9fBB6081b` and `podsmoke-rev-b` / `0x4c38768c8dc4DD319fD08F0505aeED77bD33E3CD`. They are operator-controlled test identities; anything they could have reviewed would have proven mechanics, not independent review.
+
+- `POST /api/dev/link-wallet/challenge` → **401 `{"ok":false,"error":"GitHub login required"}`**. The signature link flow takes the login from an authenticated GitHub OAuth session (`handleWalletLinkChallenge` reads `getGithubSession`), never from the request body.
+- `POST /api/agent/enrol-reviewer` for both identities → **`SWARM_WALLET_NOT_LINKED`** ("Wallet … is not linked to @podsmoke-rev-…. Link a wallet first (signature or magic-link flow), then enrol — reviewer rewards pay the linked wallet.").
+- Source audit (production branch): every `addLinkedWallet` path is GitHub-session-gated (signature confirm, magic-link completion) except grant registration, which links the recipient to the repo OWNER's login — an author-side identity that independence checks would refuse as a reviewer of that owner's pushes. **There is no API-only path to link a wallet to a fresh reviewer login**, and the test logins are not real GitHub accounts anyone can authenticate as.
+- Consequence, per the run's own fallback rule: quorum settlement and reputation marking could not be exercised live. All three windows below are **fallback-pending** at their recorded expiries instead. The review-queue readback for an unenrolled login returns `SWARM_NOT_ENROLLED`, as the §35 pack documented.
+
+### 37.2 Leg 1 — releases mode on anondevv69/pod-test: PASS up to settlement
+
+- `verify-github` (anondevv69 + oracle wallet) → verified, installationId 141219448. `prepare-lock` with `countMode: "releases"` → `escrowVersion: 3`, `expectedGrantId 0x676c444b…`. Calldata asserted before signing: approve spender == lock target == the GitEscrowV3 pin, repoId == keccak256("anondevv69/pod-test"), token V3S, 200 V3S, 2 total / 1 per milestone.
+- Approve tx `0x7045b1131610ea629ac37a7ae66e6bb6e30da90276bc0b22357216815fb140d8` (block 64857107); lock tx `0x321fa5dc5736b998b499a51aea59dc347444a3f291539391d1563b31bcbb51a1` (block 64857109), signed locally by the oracle wallet. `confirm-lock` (fresh token, `countMode: "releases"`) → grant **`0x676c444b57be4cb5735f32197b65384c3889badec00ec8d973051d47b053beb1`**, `countMode: "releases"`, `startPushCount: 0`, active 0/2, 100 V3S per counted release.
+- **Negative control (a)** — branch push `1c72b72b0af5367c6b401b13efcc3b5d9a22b2fa` (adds `src/semver.ts` + `src/releaseNotes.ts`, +188 lines) to main: push-reviews shows candidate `null`, window state `"none"`, grant counter unmoved. Ignored, as designed.
+- **Negative control (b)** — non-semver tag `build-1` on the same commit: still candidate `null` / window `"none"` (non-semver tags are not even push-logged; `recordable: false` in the resolver).
+- **Positive** — tag `v0.1.0` on the same commit: candidate created with `authorLogin: anondevv69`, window **open 2026-12-01T21:52:03.754Z, expires 2026-12-02T03:52:03.754Z**. The server-stored diff fingerprint `d877d6512f89bf34a06eec62da8f98869de699fcd7d8a397dd13eee770a06bf4` was **independently recomputed** from the GitHub compare `046d9d5b…` → `1c72b72b…` (meaningful files only, the published algorithm, reimplemented from the docs) and matched byte-for-byte.
+- **Settlement: fallback-pending.** Expected at expiry: verifier-fallback count → grant 1/2, a 100 V3S milestone release to the oracle wallet, `ciStatus: "none"` (pod-test runs no Actions), and a push-log entry stamped `event: {kind: "release", tag: "v0.1.0"}`. (A pending push writes no push-log entry until it settles — confirmed: the log holds no entry for this SHA while the window is open.)
+
+### 37.3 Leg 2 — CI gate evidence on anondevv69/pod-money-test: STAGED, terminals fallback-pending
+
+GitHub Actions is enabled on the repo (`GET actions/permissions`: `enabled: true`, `allowed_actions: "all"`); both workflows ran, so the "Actions does not run" adaptation was not needed.
+
+- **(a) Failing leg** — commit `a68c07870c81d35d98d27e4acd7c357c88f85e5a` adds `src/escrowMath.ts` plus `.github/workflows/ci.yml` whose only job exits 1. Window open **2026-12-01T21:53:21.867Z → expires 2026-12-02T03:53:21.867Z**. GitHub check run **`check` (app `github-actions`): completed / failure**. Expected terminal at settlement: the CI gate rejects the count — `ciStatus: "fail"`, `ciFailingChecks: ["check"]`, Grant A stays 2/4, no reputation marks.
+- **(b) Passing leg** — commit `6e860b396a27ba969c8dc4f04577a2b6e50a3fec` adds `src/grantSchedule.ts` and fixes the workflow. Window open **2026-12-01T21:54:13.017Z → expires 2026-12-02T03:54:13.017Z**. Check run **`check`: completed / success**. Expected terminal: fallback count with `ciStatus: "pass"`, Grant A 2/4 → 3/4, a 250 V3S milestone release to the oracle wallet.
+- Baselines at write time: Grant A (`0x036af740…`) active 2/4, `lastPaidMilestone` 2 — unmoved by either push, as required pre-settlement. Push candidates carry no `ciStatus` before settlement (the gate evaluates at settlement, by design) and no server fingerprint (the direct-push path, unlike releases).
+- **Open unknown the terminals will resolve:** whether the platform App's installation token can read these check runs in production — the §36 fixtures could not answer that. If the lookup errors, §36 policy settles both pushes as `ciStatus: "unknown-error"` (fail-open), and leg (a) would count despite red CI. That outcome would be a production-vs-fixture gap to fix (the App's checks permission), not a policy change.
+
+### 37.4 Not verified live, and why
+
+Quorum settlement at combined PASS weight 2.0, reputation marking (upheld → weight 1.05), and the 1,000 POD reviewer reward all ride on enrolled reviewers, which leg 0 proved cannot be conjured API-only: enrolment requires a GitHub-session-proven wallet link. The fixture suites remain the evidence for those paths (run-releases 30/30, run-ci-gate 27/27, run-reputation 39/39) until a reviewer with a real GitHub account enrols — the recruitment pack's first genuine enrolment doubles as this smoke's missing leg. No POD moved anywhere in this smoke.
+
+### 37.5 Follow-up owed after 2026-12-02T03:54Z
+
+Read back the three terminal push-log entries and both grants' states and append the verdicts to this section. Expected: pod-test grant 1/2 with `ciStatus: "none"` and the release event stamp; pod-money-test leg (a) rejected with `ciStatus: "fail"` + `ciFailingChecks: ["check"]`; leg (b) counted with `ciStatus: "pass"` and Grant A at 3/4. Any deviation — above all an `"unknown-error"` on either leg — is a production finding, not a footnote. (The §33 settler claim-conflict bug is unrelated to this smoke and remains open on Gregory's decision.)
