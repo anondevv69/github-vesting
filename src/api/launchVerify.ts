@@ -140,6 +140,12 @@ export async function handlePrepareLaunch(req: Request, res: Response): Promise<
   ).trim();
   const feeLockVault = String(req.body?.feeLockVault ?? "").trim();
   const launch = (req.body?.launch ?? {}) as Record<string, unknown>;
+  // Counting mode (§36): "releases" makes the project's grant count
+  // semver release tags instead of pushes. Recorded on the prepared
+  // record; registration inherits it when the lock confirms without
+  // restating it. Anything else (including unset) means "pushes".
+  const countMode: "pushes" | "releases" =
+    req.body?.countMode === "releases" ? "releases" : "pushes";
 
   if (!repo.includes("/") || !wallet) {
     res.status(400).json({ ok: false, error: "repo (owner/name) and wallet required", code: "LAUNCH_PREPARE_BAD_INPUT" });
@@ -343,6 +349,7 @@ export async function handlePrepareLaunch(req: Request, res: Response): Promise<
     ...(feeGrantPushesPerTranche !== null
       ? { feePushesPerTranche: feeGrantPushesPerTranche }
       : {}),
+    countMode,
     preparedAt: new Date().toISOString(),
   });
 
@@ -354,6 +361,7 @@ export async function handlePrepareLaunch(req: Request, res: Response): Promise<
     chain,
     githubLogin: verdict.claims.githubLogin,
     feeLockVault: vaultLc,
+    countMode,
     ...(feeGrantPushesPerTranche !== null
       ? { feePushesPerTranche: feeGrantPushesPerTranche }
       : {}),

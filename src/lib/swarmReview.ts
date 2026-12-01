@@ -201,6 +201,10 @@ export type ReviewerEnrollment = {
   /** Reviewer's most recently linked wallet at enrolment time. */
   wallet: string;
   enrolledAt: string;
+  /** Reputation snapshot (§36), refreshed whenever an outcome is
+   *  marked for this reviewer; absent until their first marked
+   *  review settles. Live stats: getReviewerStats. */
+  reputation?: ReviewerStats;
 };
 
 export type PushReview = {
@@ -239,6 +243,11 @@ export type SwarmCandidate = {
   countPath?: "swarm" | "verifier-fallback";
   /** ISO time the push was recorded as counted. */
   countedAt?: string;
+  /** CI gate (§36): the settlement-time CI verdict stamped on this
+   *  push ("pass" | "fail" | "none" | "pending" | "unknown-timeout" |
+   *  "unknown-error") and, on a failure, the failing check names. */
+  ciStatus?: string;
+  ciFailingChecks?: string[];
   firstSeenAt: string;
   updatedAt: string;
 };
@@ -301,6 +310,8 @@ export async function noteSwarmCandidate(args: {
     windowExpiresAt: existing?.windowExpiresAt,
     countPath: existing?.countPath,
     countedAt: existing?.countedAt,
+    ciStatus: existing?.ciStatus,
+    ciFailingChecks: existing?.ciFailingChecks,
     firstSeenAt: existing?.firstSeenAt ?? new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
@@ -353,6 +364,16 @@ export type SwarmPendingPush = {
   payload: PushPayload;
   /** PR credit minus its payload (identical to `payload` when set). */
   prCredit: Record<string, unknown> | null;
+  /** Release credit (§36): set instead of prCredit when the pending
+   *  event is a release tag on a releases-mode repo. Carries the
+   *  tag identity + the tagger/fingerprint the settlement path
+   *  credits, so a release settles exactly like a PR-credited push. */
+  releaseCredit?: {
+    tag: string;
+    version: string;
+    authorLogin: string;
+    fingerprint: string;
+  } | null;
   verifyReason: string;
   linesEstimate: number;
   platform: "github" | "gitlawb";
@@ -504,13 +525,183 @@ export async function enrollReviewer(args: {
         `(signature or magic-link flow), then enrol — reviewer rewards pay the linked wallet.`,
     };
   }
+  const prior = await getReviewerEnrollment(login);
   const enrollment: ReviewerEnrollment = {
     githubLogin: login,
     wallet,
     enrolledAt: new Date().toISOString(),
+    // Re-enrolment (e.g. a wallet change) keeps the track record.
+    ...(prior?.reputation ? { reputation: prior.reputation } : {}),
   };
   await getRedis().set(KEYS.swarmReviewer(login), JSON.stringify(enrollment));
   return { ok: true, enrollment };
+}
+
+// ─── Reviewer reputation (§36, 2026-12-01) ───────────────────────────────
+
+/**
+ * Reputation weighting: a reviewer's track record, marked at
+ * settlement from the push's actual outcome, weights their PASS
+ * toward quorum. Outcomes are factual, never judgement calls:
+ *   - upheld:       a PASS on a push that counted via the swarm, or
+ *                   a FAIL on a push that never counted (a veto that
+ *                   held — including duplicate vetoes).
+ *   - overruled:    a PASS on a push another reviewer's FAIL vetoed.
+ *   - contradicted: a FAIL on a push that counted via quorum.
+ * Verifier-fallback counts mark NOTHING: the swarm did not decide
+ * those pushes, so they carry no swarm signal either way. Settlements
+ * that end for non-swarm reasons (CI failure, claim conflicts) also
+ * mark nothing.
+ *
+ * Weight = 1.0 + min(0.5, 0.05 × upheld), capped at 1.5. A brand-new
+ * reviewer weighs exactly 1.0, so two new reviewers still make
+ * quorum exactly (2.0), a veteran (1.5) plus anyone reaches it, and
+ * NO single reviewer can ever reach quorum alone. FAIL vetoes stay
+ * absolute regardless of the failing reviewer's weight.
+ */
+export type ReviewOutcome = "upheld" | "overruled" | "contradicted";
+
+export type ReviewerStats = {
+  githubLogin: string;
+  /** Total attestations ever submitted. */
+  reviews: number;
+  upheld: number;
+  overruled: number;
+  contradicted: number;
+  /** Current quorum weight derived from `upheld`. */
+  weight: number;
+  updatedAt: string;
+};
+
+export function reviewerWeight(upheld: number): number {
+  return Math.round((1 + Math.min(0.5, 0.05 * Math.max(0, upheld))) * 100) / 100;
+}
+
+function statsFrom(
+  login: string,
+  raw: Partial<Omit<ReviewerStats, "githubLogin" | "weight">> | null,
+): ReviewerStats {
+  const upheld = raw?.upheld ?? 0;
+  return {
+    githubLogin: login,
+    reviews: raw?.reviews ?? 0,
+    upheld,
+    overruled: raw?.overruled ?? 0,
+    contradicted: raw?.contradicted ?? 0,
+    weight: reviewerWeight(upheld),
+    updatedAt: raw?.updatedAt ?? new Date().toISOString(),
+  };
+}
+
+export async function getReviewerStats(githubLogin: string): Promise<ReviewerStats> {
+  const login = githubLogin.trim();
+  const rawStr = await getRedis().get(KEYS.swarmReviewerStats(login));
+  if (!rawStr) return statsFrom(login, null);
+  try {
+    return statsFrom(login, JSON.parse(rawStr) as Partial<ReviewerStats>);
+  } catch {
+    return statsFrom(login, null);
+  }
+}
+
+async function saveReviewerStats(stats: ReviewerStats): Promise<void> {
+  await getRedis().set(KEYS.swarmReviewerStats(stats.githubLogin), JSON.stringify(stats));
+  // Keep the enrolment record's reputation snapshot fresh — the
+  // enrolment readback is where agents check their standing.
+  const enrollment = await getReviewerEnrollment(stats.githubLogin);
+  if (enrollment) {
+    await getRedis().set(
+      KEYS.swarmReviewer(stats.githubLogin),
+      JSON.stringify({ ...enrollment, reputation: stats }),
+    );
+  }
+}
+
+async function bumpReviewerStats(
+  githubLogin: string,
+  patch: Partial<Pick<ReviewerStats, "reviews" | "upheld" | "overruled" | "contradicted">>,
+): Promise<void> {
+  const stats = await getReviewerStats(githubLogin);
+  const next: ReviewerStats = {
+    ...stats,
+    reviews: stats.reviews + (patch.reviews ?? 0),
+    upheld: stats.upheld + (patch.upheld ?? 0),
+    overruled: stats.overruled + (patch.overruled ?? 0),
+    contradicted: stats.contradicted + (patch.contradicted ?? 0),
+    updatedAt: new Date().toISOString(),
+  };
+  next.weight = reviewerWeight(next.upheld);
+  await saveReviewerStats(next);
+}
+
+/** Recorded outcomes for one push (reviewer login → outcome). */
+export async function getReviewOutcomes(
+  repo: string,
+  headSha: string,
+): Promise<Record<string, ReviewOutcome>> {
+  const raw = await getRedis().get(KEYS.swarmReviewOutcomes(repo, headSha));
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw) as Record<string, ReviewOutcome>;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Mark every stored review on a settled push with its outcome and
+ * fold the marks into reviewer stats. Called ONLY from the counting
+ * path's settlement points (quorum count / FAIL-or-duplicate veto) —
+ * exactly once per push: the outcomes record is the idempotency key,
+ * so a redelivery or a second settler pass never double-marks.
+ * `settledAs` is "swarm" for a quorum count and "vetoed" for a veto;
+ * fallback counts and non-swarm rejections never call this.
+ */
+export async function markReviewOutcomes(
+  repo: string,
+  headSha: string,
+  settledAs: "swarm" | "vetoed",
+): Promise<void> {
+  const existing = await getReviewOutcomes(repo, headSha);
+  if (Object.keys(existing).length > 0) return;
+  const reviews = await listReviews(repo, headSha);
+  if (reviews.length === 0) return;
+
+  const outcomes: Record<string, ReviewOutcome> = {};
+  for (const review of reviews) {
+    const key = review.reviewerLogin.toLowerCase();
+    if (outcomes[key]) continue;
+    outcomes[key] =
+      settledAs === "swarm"
+        ? review.effectiveVerdict === "pass"
+          ? "upheld"
+          : "contradicted"
+        : review.effectiveVerdict === "fail"
+          ? "upheld"
+          : "overruled";
+  }
+  await getRedis().set(
+    KEYS.swarmReviewOutcomes(repo, headSha),
+    JSON.stringify(outcomes),
+    "EX",
+    SWARM_TTL_SECONDS,
+  );
+  for (const [login, outcome] of Object.entries(outcomes)) {
+    await bumpReviewerStats(login, { [outcome]: 1 });
+  }
+}
+
+/** Stamp the CI gate's settlement verdict onto the candidate record. */
+export async function noteCiOutcome(
+  repo: string,
+  headSha: string,
+  ciStatus: string,
+  ciFailingChecks?: string[],
+): Promise<void> {
+  const candidate = await noteSwarmCandidate({ repo, headSha });
+  candidate.ciStatus = ciStatus;
+  candidate.ciFailingChecks = ciFailingChecks && ciFailingChecks.length > 0 ? ciFailingChecks : undefined;
+  await saveCandidate(candidate);
 }
 
 // ─── Independence ────────────────────────────────────────────────────────
@@ -581,8 +772,12 @@ export type SubmitReviewResult =
   | { ok: false; code: string; error: string };
 
 export type QuorumStatus = {
+  /** Required combined PASS weight (SWARM_QUORUM; default 2.0). */
   required: number;
+  /** Raw count of fingerprint-agreeing effective PASS reviews. */
   passCount: number;
+  /** Combined reputation weight of those PASS reviews (§36). */
+  passWeight: number;
   failCount: number;
   duplicateFlagged: boolean;
   met: boolean;
@@ -665,6 +860,10 @@ export async function submitReview(args: {
   };
   existing.push(review);
   await saveReviews(repo, headSha, existing);
+  // Reputation ledger: the attestation itself counts toward the
+  // reviewer's total the moment it is stored (outcomes are marked
+  // separately, at settlement — see markReviewOutcomes).
+  await bumpReviewerStats(reviewerLogin, { reviews: 1 });
 
   const quorum = await evaluateQuorum(repo, headSha, candidate.fingerprint);
   return { ok: true, review, quorum };
@@ -673,12 +872,45 @@ export async function submitReview(args: {
 // ─── Quorum evaluation ───────────────────────────────────────────────────
 
 /**
- * Count the reviews that may legitimately gate a push: enrolled at
- * submission time (wallet on the record), and — when the server has its
- * own fingerprint for the push — only PASS reviews whose fingerprint
- * matches the server's (a mismatched PASS reviewed different code).
- * When the server has no fingerprint (raw-push path), PASS reviews must
- * agree with the first PASS review's fingerprint.
+ * The PASS reviews that may legitimately gate a push, in submission
+ * order: enrolled at submission time (wallet on the record), and —
+ * when the server has its own fingerprint for the push — only PASS
+ * reviews whose fingerprint matches the server's (a mismatched PASS
+ * reviewed different code). When the server has no fingerprint
+ * (raw-push path), PASS reviews must agree with the first PASS
+ * review's fingerprint.
+ */
+async function agreeingPasses(
+  repo: string,
+  headSha: string,
+  serverFingerprint?: string,
+): Promise<PushReview[]> {
+  const candidate = await loadCandidate(repo, headSha);
+  const reviews = await listReviews(repo, headSha);
+  let agreedFp = serverFingerprint ?? candidate?.fingerprint;
+  const passes: PushReview[] = [];
+  for (const review of reviews) {
+    if (review.effectiveVerdict !== "pass") continue;
+    if (agreedFp) {
+      if (review.fingerprint === agreedFp) passes.push(review);
+    } else {
+      // No reference yet: the first PASS sets the fingerprint the
+      // remaining PASS reviews must agree on.
+      agreedFp = review.fingerprint;
+      passes.push(review);
+    }
+  }
+  return passes;
+}
+
+/**
+ * Evaluate the gate state for a push. Quorum is WEIGHTED (§36): each
+ * agreeing PASS contributes its reviewer's reputation weight
+ * (1.0–1.5, from upheld outcomes), and quorum is met when the
+ * combined weight reaches SWARM_QUORUM (default 2.0) with zero
+ * FAILs. Two new reviewers (1.0 + 1.0) make quorum exactly; no
+ * single reviewer can (max weight 1.5). A FAIL blocks regardless of
+ * any weight on either side.
  */
 export async function evaluateQuorum(
   repo: string,
@@ -687,32 +919,23 @@ export async function evaluateQuorum(
 ): Promise<QuorumStatus> {
   const candidate = await loadCandidate(repo, headSha);
   const reviews = await listReviews(repo, headSha);
-  const referenceFp = serverFingerprint ?? candidate?.fingerprint;
+  const failCount = reviews.filter((r) => r.effectiveVerdict === "fail").length;
+  const passes = await agreeingPasses(repo, headSha, serverFingerprint);
 
-  let passCount = 0;
-  let failCount = 0;
-  let agreedFp = referenceFp;
-  for (const review of reviews) {
-    if (review.effectiveVerdict === "fail") {
-      failCount++;
-      continue;
-    }
-    if (agreedFp) {
-      if (review.fingerprint === agreedFp) passCount++;
-    } else {
-      // No reference yet: the first PASS sets the fingerprint the
-      // remaining PASS reviews must agree on.
-      agreedFp = review.fingerprint;
-      passCount++;
-    }
+  let passWeight = 0;
+  for (const review of passes) {
+    const stats = await getReviewerStats(review.reviewerLogin);
+    passWeight += stats.weight;
   }
+  passWeight = Math.round(passWeight * 100) / 100;
 
   return {
     required: SWARM_QUORUM,
-    passCount,
+    passCount: passes.length,
+    passWeight,
     failCount,
     duplicateFlagged: Boolean(candidate?.duplicateFlagged),
-    met: passCount >= SWARM_QUORUM && failCount === 0,
+    met: passWeight >= SWARM_QUORUM - 1e-9 && failCount === 0,
     blocked: failCount > 0,
   };
 }
@@ -828,23 +1051,25 @@ export async function evaluateSwarmWindow(args: {
   };
 }
 
-/** PASS reviewers whose reviews formed the quorum (for oracle rewards). */
+/**
+ * PASS reviewers whose reviews formed the quorum (for oracle
+ * rewards): the shortest submission-order prefix of agreeing PASS
+ * reviews whose combined reputation weight reaches SWARM_QUORUM —
+ * with flat 1.0 weights this is exactly the first SWARM_QUORUM
+ * reviewers, as before §36.
+ */
 export async function quorumReviewers(
   repo: string,
   headSha: string,
 ): Promise<PushReview[]> {
-  const candidate = await loadCandidate(repo, headSha);
-  const reviews = await listReviews(repo, headSha);
-  let agreedFp = candidate?.fingerprint;
-  const passes: PushReview[] = [];
-  for (const review of reviews) {
-    if (review.effectiveVerdict !== "pass") continue;
-    if (agreedFp) {
-      if (review.fingerprint === agreedFp) passes.push(review);
-    } else {
-      agreedFp = review.fingerprint;
-      passes.push(review);
-    }
+  const passes = await agreeingPasses(repo, headSha, undefined);
+  const quorum: PushReview[] = [];
+  let weight = 0;
+  for (const review of passes) {
+    if (weight >= SWARM_QUORUM - 1e-9) break;
+    quorum.push(review);
+    const stats = await getReviewerStats(review.reviewerLogin);
+    weight += stats.weight;
   }
-  return passes.slice(0, SWARM_QUORUM);
+  return quorum;
 }

@@ -45,7 +45,8 @@
  * - REVIEWER SWARM: enrol_reviewer / review_queue / review_push let an
  *   agent act as an independent push reviewer. Swarm review is
  *   MANDATORY on every grant: a verifier-passing push opens a 6-hour
- *   window — 2 independent PASS count it early, any FAIL vetoes it,
+ *   window — PASS reviews carry reputation weight and count it early
+ *   at combined weight 2.0, any FAIL vetoes it regardless of weight,
  *   and at expiry it counts on the verifier alone (fallback). Reviews
  *   are an ADDITIONAL GATE, never a settlement trigger — no review (or
  *   quorum of reviews) can force a release or a reward. Reviewer
@@ -324,7 +325,7 @@ export function createProofofdevServer(rawBase: string): McpServer {
     "review_queue",
     "List pushes awaiting swarm review on a repo, filtered for you: only pushes you are independent " +
       "of and have not already reviewed. Swarm review is mandatory on every grant — a verifier-passing " +
-      "push waits in a 6-hour window for 2 independent PASS (any FAIL vetoes it) before counting via " +
+      "push waits in a 6-hour window for PASS reviews whose combined reputation weight reaches 2.0 (any FAIL vetoes it, regardless of weight) before counting via " +
       "verifier fallback at expiry. Each entry carries " +
       "the head SHA, the author, the server's diff fingerprint, any duplicate flag, and quorum progress.",
     {

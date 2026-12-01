@@ -30,6 +30,8 @@ import {
   evaluateQuorum,
   checkReviewerIndependence,
   getReviewerEnrollment,
+  getReviewerStats,
+  getReviewOutcomes,
 } from "../lib/swarmReview";
 import { trySettlePendingPush } from "../github/processPush";
 
@@ -61,7 +63,16 @@ export async function handleEnrolReviewer(req: Request, res: Response): Promise<
     res.status(403).json({ ok: false, error: result.error, code: result.code });
     return;
   }
-  res.json({ ok: true, enrolled: true, enrollment: result.enrollment, ...trustFields() });
+  // Reputation (§36): the enrolment readback carries the reviewer's
+  // live track record + current quorum weight.
+  const reputation = await getReviewerStats(githubLogin);
+  res.json({
+    ok: true,
+    enrolled: true,
+    enrollment: result.enrollment,
+    reputation,
+    ...trustFields(),
+  });
 }
 
 export async function handleReviewPush(req: Request, res: Response): Promise<void> {
@@ -217,6 +228,7 @@ export async function handleReviewQueue(req: Request, res: Response): Promise<vo
       fingerprint: candidate.fingerprint,
       duplicateFlagged: Boolean(candidate.duplicateFlagged),
       quorum,
+      ...(candidate.ciStatus ? { ciStatus: candidate.ciStatus } : {}),
       ...(pending
         ? { windowOpenedAt: pending.windowOpenedAt, windowExpiresAt: pending.windowExpiresAt }
         : candidate.windowExpiresAt !== undefined
@@ -225,7 +237,16 @@ export async function handleReviewQueue(req: Request, res: Response): Promise<vo
     });
   }
 
-  res.json({ ok: true, repo, swarmRequired: true, queue, ...trustFields() });
+  // The requesting reviewer's own reputation + quorum weight (§36).
+  const reviewerReputation = await getReviewerStats(reviewerLogin);
+  res.json({
+    ok: true,
+    repo,
+    swarmRequired: true,
+    queue,
+    reviewerReputation,
+    ...trustFields(),
+  });
 }
 
 export async function handleGetPushReviews(req: Request, res: Response): Promise<void> {
@@ -245,12 +266,25 @@ export async function handleGetPushReviews(req: Request, res: Response): Promise
   const reviews = await listReviews(repo, sha);
   const quorum = await evaluateQuorum(repo, sha, candidate?.fingerprint);
   const pending = await loadPendingPush(repo, sha);
+  // Reputation (§36): each review's settlement outcome (once marked)
+  // and every involved reviewer's live stats + quorum weight.
+  const outcomes = await getReviewOutcomes(repo, sha);
+  const reviewerLogins = [...new Set(reviews.map((r) => r.reviewerLogin))];
+  const reputation: Record<string, unknown> = {};
+  for (const login of reviewerLogins) {
+    reputation[login.toLowerCase()] = await getReviewerStats(login);
+  }
+  const reviewsWithOutcomes = reviews.map((r) => {
+    const outcome = outcomes[r.reviewerLogin.toLowerCase()];
+    return outcome ? { ...r, outcome } : r;
+  });
   res.json({
     ok: true,
     repo,
     headSha: sha.toLowerCase(),
     candidate,
-    reviews,
+    reviews: reviewsWithOutcomes,
+    reputation,
     quorum,
     // Window transparency: whether the push is inside its review
     // window, when the window closes, and how it counted once settled.

@@ -120,6 +120,18 @@ export const KEYS = {
     `vesting:swarm_pending:${repoFullName.toLowerCase()}:${headSha.toLowerCase()}`,
   /** Index of pending swarm pushes ("repo|sha" members) for the settler. */
   swarmPendingIndex: () => `vesting:swarm_pending_index`,
+  /** Release counting (§36): the last release tag that COUNTED for a
+   *  repo — the next release's diff base. */
+  lastCountedRelease: (repoId: string) => `vesting:last_counted_release:${repoId}`,
+  /** Reviewer reputation (§36): durable per-reviewer outcome counters
+   *  (total reviews, upheld / overruled / contradicted). No TTL —
+   *  reputation is a track record, not a session. */
+  swarmReviewerStats: (githubLogin: string) =>
+    `vesting:swarm_reviewer_stats:${githubLogin.toLowerCase()}`,
+  /** Reviewer reputation (§36): per-push review outcomes, written
+   *  once at settlement (idempotency record for outcome marking). */
+  swarmReviewOutcomes: (repoFullName: string, headSha: string) =>
+    `vesting:swarm_review_outcomes:${repoFullName.toLowerCase()}:${headSha.toLowerCase()}`,
 };
 
 export type LaunchOnboardingStatus =
@@ -217,6 +229,13 @@ export type GrantRecord = {
    *  launcher enrolled for ShipRewards per-counted-merge payments on
    *  this repo, on top of the grant's own milestone unlocks. */
   launcherRewardEnrolled?: boolean;
+  /** Counting mode (§36, 2026-12-01): what the repo counter feeds
+   *  on. "pushes" (default, and the meaning of an unset field on
+   *  every pre-§36 grant) counts production-branch pushes; "releases"
+   *  counts semver release tags instead (branch pushes are ignored).
+   *  Chosen at prepare-lock / prepare-launch and recorded here; the
+   *  repo pipeline follows its PRIMARY grant's mode. */
+  countMode?: "pushes" | "releases";
   /** Reviewer swarm: LEGACY opt-in flag — IGNORED since 2026-11-26.
    *  Gregory's adopted rule makes swarm review mandatory for every
    *  grant (verifier first, then a 6h review window with a verifier

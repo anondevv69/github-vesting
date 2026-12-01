@@ -230,6 +230,7 @@ async function parseLockBody(req: Request): Promise<
       totalPushes: number;
       pushesPerMilestone: number;
       chain: VestingChainKey;
+      countMode: "pushes" | "releases";
     }
   | { error: string }
 > {
@@ -254,6 +255,12 @@ async function parseLockBody(req: Request): Promise<
   const pushesPerMilestone = Number(
     req.body?.pushesPerMilestone ?? req.query["pushesPerMilestone"] ?? totalPushes,
   );
+  // Counting mode (§36): "releases" = the grant counts semver
+  // release tags instead of pushes. Default "pushes".
+  const countMode: "pushes" | "releases" =
+    String(req.body?.countMode ?? req.query["countMode"] ?? "pushes") === "releases"
+      ? "releases"
+      : "pushes";
 
   return {
     wallet,
@@ -263,6 +270,7 @@ async function parseLockBody(req: Request): Promise<
     totalPushes,
     pushesPerMilestone,
     chain,
+    countMode,
   };
 }
 
@@ -350,7 +358,7 @@ export async function handleAgentPrepareLock(req: Request, res: Response): Promi
     return;
   }
 
-  const { wallet, repo, token, amount, totalPushes, pushesPerMilestone, chain } = parsed;
+  const { wallet, repo, token, amount, totalPushes, pushesPerMilestone, chain, countMode } = parsed;
   const normalizedRepo = normalizeRepoFullName(repo);
 
   const repoCheck = await validateGithubRepo(normalizedRepo);
@@ -396,10 +404,11 @@ export async function handleAgentPrepareLock(req: Request, res: Response): Promi
     const claimVerified =
       repoClaim?.status === "verified" && repoClaim.wallet === wallet.toLowerCase();
 
+    const unit = countMode === "releases" ? "verified releases" : "verified pushes";
     const scheduleSummary =
       pushesPerMilestone === totalPushes
-        ? `all tokens after ${totalPushes} verified pushes`
-        : `every ${pushesPerMilestone} pushes (${totalPushes / pushesPerMilestone} releases)`;
+        ? `all tokens after ${totalPushes} ${unit}`
+        : `every ${pushesPerMilestone} ${unit} (${totalPushes / pushesPerMilestone} releases)`;
 
     const replyText =
       `Ready to lock ${prep.amountFormatted} ${prep.tokenSymbol} on ${normalizedRepo}.\n` +
@@ -416,6 +425,7 @@ export async function handleAgentPrepareLock(req: Request, res: Response): Promi
       webFallback: `${env.FRONTEND_URL}/create`,
       wallet,
       repo: normalizedRepo,
+      countMode,
       installationId: gh.installationId,
       ...prep,
       repoClaim: {
@@ -534,6 +544,14 @@ export async function handleAgentConfirmLock(req: Request, res: Response): Promi
     installationId: gh.installationId ?? 0,
     streaming,
     ...(eventGrantId ? { grantId: eventGrantId } : {}),
+    // Counting mode (§36): forwarded so the grant records the mode
+    // chosen at prepare-lock; registration falls back to the
+    // prepared-launch record, then "pushes", when absent.
+    countMode: String(req.body?.countMode ?? req.query["countMode"] ?? "") === "releases"
+      ? "releases"
+      : String(req.body?.countMode ?? req.query["countMode"] ?? "") === "pushes"
+        ? "pushes"
+        : undefined,
     // Launch gate: forward the caller's verification token so grant
     // registration re-validates it and marks the grant launchVerified.
     launchVerificationToken: extractLaunchToken(req),

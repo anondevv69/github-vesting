@@ -84,6 +84,13 @@ export type PushLogEntry = {
   accepted?: boolean;
   /** Swarm verdict recorded at webhook time (swarm-gated grants). */
   swarm?: SwarmLogInfo;
+  /** CI gate verdict recorded at settlement (§36). */
+  ci?: { status: string; failingChecks?: string[] };
+  /** Event kind (§36): absent/"push" for branch pushes; release
+   *  entries carry { kind: "release", tag }. Informational — the
+   *  replay's rules read the same recorded fields for both kinds
+   *  (a release entry records the production branch it released). */
+  event?: { kind: string; tag: string };
 };
 
 export type RecountDecision = {
@@ -172,6 +179,19 @@ function replayInto(entries: PushLogEntry[], state: ReplayState): RecountDecisio
     if (e.swarm?.required && !e.swarm.met) {
       reject(
         `Swarm review: recorded quorum not met (${e.swarm.passCount} PASS / ${e.swarm.failCount} FAIL${e.swarm.duplicateFlagged ? ", duplicate-flagged" : ""}) — not counted`,
+      );
+      continue;
+    }
+    // Rule 8 (§36): the recorded CI verdict. A push/release whose
+    // settlement-time CI gate failed never counted on the live path,
+    // even when the verifier and swarm stamps pass it — the CI
+    // rejection is recorded as a rejected entry carrying ci.status
+    // "fail", and the replay honours it at the same point in the
+    // pipeline (after the swarm gate, before the claim rules), so it
+    // consumes no cap/cooldown state either.
+    if (e.ci?.status === "fail") {
+      reject(
+        `CI checks failed (${(e.ci.failingChecks ?? []).join(", ") || "see record"}) — not counted`,
       );
       continue;
     }

@@ -40,6 +40,18 @@ const IGNORED_PATTERNS = [
   /^\.github\//,
 ];
 
+/**
+ * CI gate evidence recorded on a push-log entry (§36): the
+ * settlement-time verdict for the counted-candidate event. The
+ * recount treats a "fail" entry as never counting (its rule 8);
+ * every other status is informational — the entry's own
+ * accepted/swarm fields already say how it settled.
+ */
+export type CiLogInfo = {
+  status: string;
+  failingChecks?: string[];
+};
+
 export type PushPayload = {
   ref: string;
   forced: boolean;
@@ -79,6 +91,9 @@ export type SwarmLogInfo = {
   /** Diff fingerprint the quorum agreed on (PR-credit path), when known. */
   fingerprint?: string;
   passCount: number;
+  /** Combined reputation weight of the PASS reviews (§36). Optional:
+   *  entries recorded before weighted quorum carry only passCount. */
+  passWeight?: number;
   failCount: number;
   /** A reviewer/candidate flagged this diff as a duplicate. */
   duplicateFlagged: boolean;
@@ -361,6 +376,12 @@ export async function recordVerifiedPush(
     bypassCooldown?: boolean;
     /** Swarm verdict to stamp onto the recorded entry (recount evidence). */
     swarm?: SwarmLogInfo;
+    /** CI gate verdict to stamp onto the recorded entry (§36). */
+    ci?: CiLogInfo;
+    /** Release events (§36): the entry is a counted release tag,
+     *  not a branch push — recorded so status surfaces and the
+     *  recount can tell the two event kinds apart. */
+    event?: { kind: "release"; tag: string };
     /** Override "now" (tests); defaults to Date.now(). */
     nowMs?: number;
   },
@@ -384,6 +405,8 @@ export async function recordVerifiedPush(
     commitCount: payload.commits.length,
     accepted: true,
     ...(opts?.swarm ? { swarm: opts.swarm } : {}),
+    ...(opts?.ci ? { ci: opts.ci } : {}),
+    ...(opts?.event ? { event: opts.event } : {}),
   });
 
   const result = (await (redis as unknown as {
@@ -416,7 +439,7 @@ export async function recordRejectedPush(
   repoId: string,
   payload: PushPayload,
   verifyResult: Extract<VerifyResult, { accepted: false }>,
-  extra?: { swarm?: SwarmLogInfo },
+  extra?: { swarm?: SwarmLogInfo; ci?: CiLogInfo; event?: { kind: "release"; tag: string } },
 ): Promise<void> {
   const headSha = headCommitSha(payload) ?? "unknown";
   const logEntry = JSON.stringify({
@@ -430,6 +453,8 @@ export async function recordRejectedPush(
     ...(verifyResult.linesEstimate != null ? { linesEstimate: verifyResult.linesEstimate } : {}),
     ...(verifyResult.codeFiles != null ? { codeFiles: verifyResult.codeFiles } : {}),
     ...(extra?.swarm ? { swarm: extra.swarm } : {}),
+    ...(extra?.ci ? { ci: extra.ci } : {}),
+    ...(extra?.event ? { event: extra.event } : {}),
   });
   const redis = getRedis();
   const logKey = KEYS.pushLog(repoId);
