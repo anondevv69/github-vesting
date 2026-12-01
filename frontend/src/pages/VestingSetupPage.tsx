@@ -181,6 +181,16 @@ export function VestingSetupPage() {
   const [error, setError] = useState<string | null>(null);
   const [lockTxHash, setLockTxHash] = useState<string | null>(null);
   const [installationId, setInstallationId] = useState<number | null>(null);
+  // Connect Lite (public repos): alternative to the App install at
+  // step 6 — connect/start returns a shown-once secret + two files
+  // to commit; connect/verify activates; registration then runs
+  // with a lite verification token (locks only, never launches).
+  const [lite, setLite] = useState<{
+    phase: "idle" | "started" | "active" | "error";
+    secret?: string;
+    files?: { path: string; contents: string }[];
+    message?: string;
+  }>({ phase: "idle" });
   const [installCheck, setInstallCheck] = useState<{
     ok: boolean;
     message: string;
@@ -575,7 +585,75 @@ export function VestingSetupPage() {
       .catch(() => setInstallCheck({ ok: false, message: "Could not verify GitHub App access" }));
   }, [step, form.platform, form.repoFullName]);
 
-  async function handleRegister() {
+  async function liteConnectStart() {
+    if (!wallet || !form.repoFullName.trim()) return;
+    setLite({ phase: "idle", message: "Starting…" });
+    try {
+      const res = await fetch(`${API_BASE}/api/lite/connect/start`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ repo: form.repoFullName.trim(), wallet }),
+      });
+      const d = (await res.json()) as {
+        ok: boolean;
+        error?: string;
+        secret?: string;
+        files?: { path: string; contents: string }[];
+      };
+      if (!d.ok) throw new Error(d.error ?? "Connect Lite start failed");
+      setLite({ phase: "started", secret: <redacted>, files: d.files });
+    } catch (e) {
+      setLite({
+        phase: "error",
+        message: e instanceof Error ? e.message : "Connect Lite start failed",
+      });
+    }
+  }
+
+  async function liteConnectVerify() {
+    try {
+      const res = await fetch(`${API_BASE}/api/lite/connect/verify`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ repo: form.repoFullName.trim() }),
+      });
+      const d = (await res.json()) as { ok: boolean; error?: string; state?: string };
+      if (!d.ok) throw new Error(d.error ?? "Connect Lite verify failed");
+      setLite({ phase: "active" });
+    } catch (e) {
+      setLite({
+        phase: "error",
+        message: e instanceof Error ? e.message : "Connect Lite verify failed",
+      });
+    }
+  }
+
+  async function liteActivate() {
+    if (!githubUser) return;
+    try {
+      const res = await fetch(`${API_BASE}/api/lite/verify`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          githubLogin: githubUser.login,
+          repo: form.repoFullName.trim(),
+          wallet,
+          chain: form.chain,
+        }),
+      });
+      const d = (await res.json()) as { ok: boolean; error?: string; verificationToken?: string };
+      if (!d.ok || !d.verificationToken) {
+        throw new Error(d.error ?? "Connect Lite verification failed");
+      }
+      await handleRegister(d.verificationToken);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Connect Lite activation failed");
+    }
+  }
+
+  async function handleRegister(liteVerificationToken?: string) {
     if (!wallet || !lockTxHash) return;
     if (form.platform === "github" && !githubUser) return;
     if (form.platform === "gitlawb" && !gitlawbWebhookReady) return;
@@ -602,6 +680,9 @@ export function VestingSetupPage() {
           onChainTxHash: lockTxHash,
           installationId: form.platform === "github" ? installationId : 0,
           streaming: isBankrToken,
+          ...(liteVerificationToken
+            ? { launchVerificationToken: liteVerificationToken }
+            : {}),
         }),
       });
       const data = await res.json() as {
@@ -1029,6 +1110,66 @@ gl repo create my-project`}</pre>
           >
             {busy ? "Activating…" : "Activate vesting →"}
           </button>
+
+          <div style={{ marginTop: "2rem", borderTop: "1px solid #ddd", paddingTop: "1rem" }}>
+            <h3>Or connect with Connect Lite (public repos, no App install)</h3>
+            <p className="muted">
+              For a public repo you own, Connect Lite replaces the App install with a
+              small doorbell workflow committed to the repo. The platform reads every
+              commit back from GitHub itself and runs the same verification pipeline;
+              a reconciliation sweep covers anything the doorbell misses. Locks only —
+              launches still need the GitHub App.
+            </p>
+            {lite.phase === "idle" && (
+              <button type="button" className="btn btn-secondary" onClick={() => void liteConnectStart()}>
+                Connect with Connect Lite
+              </button>
+            )}
+            {lite.phase === "error" && (
+              <>
+                <p className="err" style={{ whiteSpace: "pre-wrap" }}>{lite.message}</p>
+                <button type="button" className="btn btn-secondary" onClick={() => void liteConnectStart()}>
+                  Try again
+                </button>
+              </>
+            )}
+            {lite.phase === "started" && (
+              <>
+                <p>
+                  1. Add this Actions secret to the repo (Settings → Secrets and
+                  variables → Actions), named <code>PROOFOFDEV_SECRET</code> — it is
+                  shown once:
+                </p>
+                <pre className="code-block">{lite.secret}</pre>
+                <p>2. Commit both files to the production branch:</p>
+                {(lite.files ?? []).map((f) => (
+                  <div key={f.path}>
+                    <p className="muted"><code>{f.path}</code></p>
+                    <pre className="code-block">{f.contents}</pre>
+                  </div>
+                ))}
+                <button type="button" className="btn btn-secondary" onClick={() => void liteConnectVerify()}>
+                  I committed the files — verify
+                </button>
+              </>
+            )}
+            {lite.phase === "active" && (
+              <>
+                <p className="ok-msg">
+                  Connected via Connect Lite. Activate vesting to register this lock
+                  against the connection.
+                </p>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={busy}
+                  onClick={() => void liteActivate()}
+                >
+                  {busy ? "Activating…" : "Activate vesting via Connect Lite →"}
+                </button>
+              </>
+            )}
+          </div>
         </section>
       )}
 
