@@ -58,6 +58,17 @@ type LockResponse = {
     totalMilestones: number;
   };
   githubOwner: string;
+  /** Connect Lite (§11.2): present only for lite-connected grants. */
+  lite?: {
+    connectionId: string;
+    state: string;
+    staleReason?: string;
+    productionBranch: string;
+    lastBellAt?: string;
+    lastSweepAt?: string;
+    bellCount: number;
+    droppedBells: number;
+  };
   releasedFormatted: string;
   remainingFormatted: string;
   recentPushes: Array<{
@@ -68,6 +79,7 @@ type LockResponse = {
     commitCount?: number;
     accepted?: boolean;
     reason?: string;
+    via?: string;
   }>;
   tokenHolders: Array<{
     wallet: string;
@@ -223,9 +235,28 @@ export function LockPage() {
             <Link to={`/dev/${githubOwner}`}>@{githubOwner}</Link>
             <span className={`badge ${grant.status}`}>{grant.status}</span>
             <span className="chain-badge">{grant.chain}</span>
+            {data.lite && (
+              <span className="chain-badge" title="This repo counts pushes through Connect Lite (doorbell workflow + reconciliation sweep) instead of the GitHub App">
+                Connect Lite · {data.lite.state}
+                {data.lite.staleReason ? ` (${data.lite.staleReason})` : ""}
+              </span>
+            )}
           </div>
         </div>
       </header>
+
+      {data.lite && (
+        <p className="muted" style={{ marginTop: "0.5rem" }}>
+          Connect Lite: {data.lite.state}
+          {data.lite.staleReason ? ` — ${data.lite.staleReason}` : ""}
+          {data.lite.lastBellAt
+            ? ` · last bell ${new Date(data.lite.lastBellAt).toLocaleString()}`
+            : " · no bell yet (the sweep still reconciles this repo)"}
+          {data.lite.lastSweepAt
+            ? ` · last sweep ${new Date(data.lite.lastSweepAt).toLocaleString()}`
+            : ""}
+        </p>
+      )}
 
       <div className="stat-bar lock-stat-bar">
         <div className="stat-bar__cell">
