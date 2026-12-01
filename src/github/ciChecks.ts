@@ -34,11 +34,24 @@
  *     failing closed on an actual red CI is the rule that matters.
  */
 
-import { getGithubApp, resolveInstallationForRepo } from "./githubApp";
+import { repoReader } from "./repoReads";
 import { splitRepo } from "../lib/repoId";
 
 /** Conclusions that mean "CI says this commit is broken". */
 const FAILING_CONCLUSIONS = new Set(["failure", "timed_out", "action_required"]);
+
+/**
+ * The platform's OWN check jobs (Connect Lite design §5.4): the
+ * doorbell workflow's ring job (mode A) and embedded reporter job
+ * (mode B) land on the very commits this gate judges. They are
+ * excluded BY NAME on every path — App included — so a lite repo
+ * with no real CI reads ciStatus "none" exactly as the same repo
+ * does on the App path, and a failed ring (secret unset, backend
+ * down) can never masquerade as a failing test. A developer who
+ * renames a real test job to one of these names has visibly opted
+ * that job out of gating in a public workflow file.
+ */
+export const PLATFORM_CHECK_JOB_NAMES = new Set(["proofofdev-ring", "proofofdev-report"]);
 
 /** How long a pending CI may defer settlement, from window open. */
 export const CI_PENDING_MAX_MS = 24 * 3600_000;
@@ -98,29 +111,15 @@ export async function evaluateCiGate(args: {
       : { state: "pending", ciStatus: "pending", failingChecks: [] };
 
   try {
-    const [owner, repo] = splitRepo(args.repoFullName, "github");
-    const installation =
-      args.installationId && args.installationId > 0
-        ? args.installationId
-        : await resolveInstallationForRepo(owner, repo);
-    if (!installation) {
+    const reader = await repoReader(args.repoFullName, args.installationId);
+    if (!reader) {
       return { state: "pass", ciStatus: "unknown-error", failingChecks: [] };
     }
-    const app = getGithubApp();
-    const octokit = await app.getInstallationOctokit(installation);
     const ref = args.headSha.toLowerCase();
 
-    const runsResp = await withTimeout(
-      octokit.request("GET /repos/{owner}/{repo}/commits/{ref}/check-runs", {
-        owner,
-        repo,
-        ref,
-        per_page: 100,
-      }),
-      CI_LOOKUP_TIMEOUT_MS,
-    );
-    const runs = ((runsResp.data as unknown as { check_runs?: CheckRunShape[] }).check_runs ??
-      []) as CheckRunShape[];
+    const allRuns = await withTimeout(reader.getCheckRuns(ref), CI_LOOKUP_TIMEOUT_MS);
+    // The platform's own doorbell jobs never gate (§5.4).
+    const runs = allRuns.filter((r) => !(r.name && PLATFORM_CHECK_JOB_NAMES.has(r.name)));
 
     if (runs.length > 0) {
       const completed = runs.filter((r) => r.status === "completed");
@@ -145,15 +144,7 @@ export async function evaluateCiGate(args: {
     }
 
     // No check runs at all — fall back to the combined commit status.
-    const statusResp = await withTimeout(
-      octokit.request("GET /repos/{owner}/{repo}/commits/{ref}/status", {
-        owner,
-        repo,
-        ref,
-      }),
-      CI_LOOKUP_TIMEOUT_MS,
-    );
-    const combined = statusResp.data as unknown as CombinedStatusShape;
+    const combined = await withTimeout(reader.getCombinedStatus(ref), CI_LOOKUP_TIMEOUT_MS);
     const statuses = combined.statuses ?? [];
     if (statuses.length === 0) {
       return { state: "pass", ciStatus: "none", failingChecks: [] };

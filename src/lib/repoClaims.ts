@@ -12,9 +12,8 @@ import { getRedis, KEYS, type RepoClaimRecord } from "./redis";
 import { normalizeRepoFullName } from "./repoId";
 import { isValidWallet } from "./grantsHelper";
 import { verifyWalletMessage } from "./walletSignature";
-import { resolveInstallationForRepo } from "../github/githubApp";
-import { getGithubApp } from "../github/githubApp";
 import { addLinkedWallet } from "./devWallets";
+import { repoReader } from "../github/repoReads";
 
 export const CLAIM_FILE_PATH = ".proofofdev/claim.json";
 export const CLAIM_CHALLENGE_TTL_SEC = 60 * 60 * 24; // 24h
@@ -223,31 +222,15 @@ export async function markClaimVerified(
 export async function fetchClaimFileFromGithub(
   repoFullName: string,
 ): Promise<string | null> {
+  // Connect Lite §5.1: this hand-rolled installation-or-fetch fallback
+  // was the read seam written early and inline; it now routes through
+  // repoReads like every other pipeline read (installation backend
+  // when an installation exists, public backend otherwise).
   const normalized = normalizeRepoFullName(repoFullName);
-  const [owner, repo] = normalized.split("/") as [string, string];
-  const installId = await resolveInstallationForRepo(owner, repo);
-
   try {
-    if (installId) {
-      const app = getGithubApp();
-      const octokit = await app.getInstallationOctokit(installId);
-      const { data } = await octokit.request("GET /repos/{owner}/{repo}/contents/{path}", {
-        owner,
-        repo,
-        path: CLAIM_FILE_PATH,
-      });
-      if (Array.isArray(data) || data.type !== "file" || !("content" in data)) return null;
-      return Buffer.from(data.content, "base64").toString("utf8");
-    }
-
-    const res = await fetch(
-      `https://api.github.com/repos/${owner}/${repo}/contents/${encodeURIComponent(CLAIM_FILE_PATH)}`,
-      { headers: { accept: "application/vnd.github+json", "user-agent": "github-vesting" } },
-    );
-    if (!res.ok) return null;
-    const data = (await res.json()) as { content?: string; encoding?: string };
-    if (!data.content) return null;
-    return Buffer.from(data.content.replace(/\n/g, ""), "base64").toString("utf8");
+    const reader = await repoReader(normalized);
+    if (!reader) return null;
+    return await reader.getContents(CLAIM_FILE_PATH);
   } catch {
     return null;
   }

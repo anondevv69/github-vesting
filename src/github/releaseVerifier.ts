@@ -20,11 +20,10 @@
  * production branch cannot reach never counts.
  */
 
-import { getGithubApp, resolveInstallationForRepo } from "./githubApp";
+import { repoReader, type RepoReader } from "./repoReads";
 import { isMeaningfulFile } from "./pushVerifier";
 import { computeDiffFingerprint } from "../lib/swarmReview";
 import { getRedis, KEYS } from "../lib/redis";
-import { splitRepo } from "../lib/repoId";
 
 const PRODUCTION_BRANCHES = new Set(["main", "master", "production", "prod"]);
 
@@ -79,25 +78,11 @@ type CompareShape = {
   files?: ReleaseFile[];
 };
 
-type CommitShape = {
-  sha?: string;
-  parents?: Array<{ sha?: string }>;
-  files?: ReleaseFile[];
-};
-
-async function octokitFor(args: {
+async function readerFor(args: {
   repoFullName: string;
   installationId?: number;
-}) {
-  const [owner, repo] = splitRepo(args.repoFullName, "github");
-  const installation =
-    args.installationId && args.installationId > 0
-      ? args.installationId
-      : await resolveInstallationForRepo(owner, repo);
-  if (!installation) return null;
-  const app = getGithubApp();
-  const octokit = await app.getInstallationOctokit(installation);
-  return { owner, repo, octokit };
+}): Promise<RepoReader | null> {
+  return repoReader(args.repoFullName, args.installationId);
 }
 
 /**
@@ -122,19 +107,18 @@ export async function resolveReleaseEvent(args: {
   }
 
   try {
-    const ctx = await octokitFor(args);
-    if (!ctx) {
+    const reader = await readerFor(args);
+    if (!reader) {
       return {
         ok: false,
         recordable: false,
-        reason: `No GitHub App installation can read ${args.repoFullName} — release not counted`,
+        reason: `No GitHub reader could resolve ${args.repoFullName} — release not counted`,
       };
     }
-    const { owner, repo, octokit } = ctx;
 
     // Production branch = the repo's default branch, when it is one.
-    const repoResp = await octokit.request("GET /repos/{owner}/{repo}", { owner, repo });
-    const branch = (repoResp.data as unknown as { default_branch?: string }).default_branch ?? "";
+    const repoInfo = await reader.getRepo();
+    const branch = repoInfo.default_branch ?? "";
     if (!PRODUCTION_BRANCHES.has(branch)) {
       return {
         ok: false,
@@ -145,23 +129,13 @@ export async function resolveReleaseEvent(args: {
     }
 
     // Resolve the tag ref, peeling annotated tags to their commit.
-    const refResp = await octokit.request("GET /repos/{owner}/{repo}/git/ref/{ref}", {
-      owner,
-      repo,
-      ref: `tags/${args.tagName}`,
-    });
-    const refObj = (refResp.data as unknown as { object?: { sha?: string; type?: string } }).object;
+    const refObj = await reader.getRef(`tags/${args.tagName}`);
     if (!refObj?.sha) {
       return { ok: false, recordable: false, reason: `Tag ${args.tagName} could not be resolved` };
     }
     let tagSha = refObj.sha.toLowerCase();
     if (refObj.type === "tag") {
-      const tagResp = await octokit.request("GET /repos/{owner}/{repo}/git/tags/{tag_sha}", {
-        owner,
-        repo,
-        tag_sha: refObj.sha,
-      });
-      const inner = (tagResp.data as unknown as { object?: { sha?: string } }).object;
+      const inner = await reader.getTagObject(refObj.sha);
       if (!inner?.sha) {
         return { ok: false, recordable: false, reason: `Tag ${args.tagName} could not be peeled to a commit` };
       }
@@ -185,13 +159,7 @@ export async function resolveReleaseEvent(args: {
     // tip of) the production branch. Compare base=tag → head=branch:
     // "ahead" means the branch is ahead of the tag (tag is an
     // ancestor); "identical" means the tag IS the branch tip.
-    const reachResp = await octokit.request("GET /repos/{owner}/{repo}/compare/{base}...{head}", {
-      owner,
-      repo,
-      base: tagSha,
-      head: branch,
-    });
-    const reach = reachResp.data as unknown as CompareShape;
+    const reach = await reader.compare(tagSha, branch);
     if (reach.status !== "ahead" && reach.status !== "identical") {
       return {
         ok: false,
@@ -210,25 +178,14 @@ export async function resolveReleaseEvent(args: {
     const previous = await getLastCountedRelease(args.repoId);
     let files: ReleaseFile[];
     if (previous && previous.sha.toLowerCase() !== tagSha) {
-      const diffResp = await octokit.request(
-        "GET /repos/{owner}/{repo}/compare/{base}...{head}",
-        { owner, repo, base: previous.sha, head: tagSha },
-      );
-      files = ((diffResp.data as unknown as CompareShape).files ?? []) as ReleaseFile[];
+      const diff = await reader.compare(previous.sha, tagSha);
+      files = (diff.files ?? []) as ReleaseFile[];
     } else {
-      const commitResp = await octokit.request("GET /repos/{owner}/{repo}/commits/{ref}", {
-        owner,
-        repo,
-        ref: tagSha,
-      });
-      const commit = commitResp.data as unknown as CommitShape;
+      const commit = await reader.getCommit(tagSha);
       const parent = commit.parents?.[0]?.sha;
       if (parent) {
-        const diffResp = await octokit.request(
-          "GET /repos/{owner}/{repo}/compare/{base}...{head}",
-          { owner, repo, base: parent, head: tagSha },
-        );
-        files = ((diffResp.data as unknown as CompareShape).files ?? []) as ReleaseFile[];
+        const diff = await reader.compare(parent, tagSha);
+        files = (diff.files ?? []) as ReleaseFile[];
       } else {
         files = (commit.files ?? []) as ReleaseFile[];
       }

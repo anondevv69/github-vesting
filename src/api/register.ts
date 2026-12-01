@@ -31,7 +31,12 @@ import {
 import { verifyGitlawbRepoExists, fetchGitlawbRepo } from "../gitlawb/client";
 import { addLinkedWallet } from "../lib/devWallets";
 import { detectChainFromLockTx } from "../lib/detectGrantChain";
-import { validateLaunchToken, recordLauncherRewardEnrollment } from "../lib/launchGate";
+import {
+  validateLaunchToken,
+  recordLauncherRewardEnrollment,
+  claimsVia,
+  type LaunchVerificationClaims,
+} from "../lib/launchGate";
 import {
   getPreparedLaunch,
   readVaultBinding,
@@ -244,6 +249,7 @@ export async function handleRegister(req: Request, res: Response): Promise<void>
   // refused. Grants carrying a validated token are stamped launchVerified;
   // a launch with no verification record gets no launch recognition.
   let launchVerifiedLogin: string | undefined;
+  let liteClaims: LaunchVerificationClaims | undefined;
   let launchVerificationNonce: string | undefined;
   let launchTokenIat: number | undefined;
   let launchTokenChainId: number | undefined;
@@ -262,6 +268,10 @@ export async function handleRegister(req: Request, res: Response): Promise<void>
     launchVerificationNonce = verdict.claims.nonce;
     launchTokenIat = verdict.claims.iat;
     launchTokenChainId = verdict.claims.chainId;
+    // Connect Lite (§6.5): a lite token's claims drive the lite
+    // registration branch below — installation resolution is skipped
+    // and the grant is stamped from the CLAIMS, never the body.
+    if (claimsVia(verdict.claims) === "lite") liteClaims = verdict.claims;
   }
 
   const detectedChain = await detectChainFromLockTx(onChainTxHash);
@@ -338,6 +348,15 @@ export async function handleRegister(req: Request, res: Response): Promise<void>
   //     can never chain to it.
   let prepared: Awaited<ReturnType<typeof getPreparedLaunch>> = null;
   let effectiveIat = launchTokenIat;
+  // Connect Lite (Decision 3): a lite token can NEVER produce a
+  // launchVerified stamp — lite verifies locks, not launches. The
+  // grant registers as an ordinary (lite) vesting lock.
+  if (liteClaims && launchVerifiedLogin) {
+    withholdStamp(
+      "LAUNCH_TOKEN_LITE_NOT_FOR_LAUNCH",
+      "The registration presented a Connect Lite verification token — lite covers locks only, so the grant registers WITHOUT the launchVerified stamp or launcher enrolment.",
+    );
+  }
   if (launchVerifiedLogin && launchTokenIat !== undefined) {
     let lookupFailed = false;
     try {
@@ -534,7 +553,12 @@ export async function handleRegister(req: Request, res: Response): Promise<void>
 
   let githubInstallId = Number(installationId ?? 0);
 
-  if (platform === "github") {
+  if (platform === "github" && liteClaims) {
+    // Connect Lite (§6.5): no installation exists or is needed —
+    // the connection record IS the repo-access proof, and every
+    // read for this repo goes through the public seam.
+    githubInstallId = 0;
+  } else if (platform === "github") {
     const [owner, repoName] = splitRepo(normalizedRepo, "github");
     let installId = githubInstallId;
 
@@ -639,6 +663,12 @@ export async function handleRegister(req: Request, res: Response): Promise<void>
     installationId: platform === "github" ? githubInstallId : Number(installationId ?? 0),
     launchVerified: launchVerifiedLogin ? true : undefined,
     launchVerifiedLogin,
+    ...(liteClaims
+      ? {
+          connectionVia: "lite" as const,
+          ...(liteClaims.connectionId ? { liteConnectionId: liteClaims.connectionId } : {}),
+        }
+      : {}),
     launcherRewardEnrolled: launchVerifiedLogin ? true : undefined,
     feeLockVault:
       typeof body.feeLockVault === "string" && /^0x[0-9a-fA-F]{40}$/.test(body.feeLockVault)

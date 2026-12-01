@@ -2,7 +2,7 @@
 name: claude-vesting
 description: Proof of Dev — GitHub-gated token vesting (proofofdev.xyz). Lock any ERC-20 on Base so verified pushes and merged PRs release it on a milestone schedule, check vesting progress for a wallet or repo, link a GitHub account to a wallet, and earn the per-counted-merge ShipRewards payout as a PR author. Use when the user mentions Proof of Dev, proofofdev, github vesting, locking tokens against a repo, vesting progress / verified pushes / milestones, linking a wallet to GitHub, merge rewards, reporting a ship (attestation) or checking a ship report's state, or asks what a Claude Ship / /ship merge earned. Works entirely over the agent API at https://api.proofofdev.xyz — no website required.
 tags: [github, vesting, claude, base, defi, proofofdev, rewards]
-version: 3.3
+version: 3.4
 ---
 
 # Proof of Dev — Claude skill (GitHub-gated token vesting)
@@ -243,6 +243,42 @@ Dev cannot be stopped on-chain — it simply earns none of that
 recognition.) The launch-prep surface (`POST /api/launch/prepare-launch`,
 `POST /api/launch/onboard`, MCP `prepare_launch`) is **live in
 production** and gated by the same token.
+
+### Step 1-Lite — Connect Lite (locks on public repos, no App install)
+
+If the repo is **public**, owned by the user's GitHub login, and the
+ask is a **lock** (not a launch), the user does not have to install
+the GitHub App. Connect Lite verifies the same {login, repo, wallet}
+pair against a repo-carried connection instead:
+
+1. **Connect** (once per repo): `POST /api/lite/connect/start`
+   `{ repo, wallet }` — needs the user's GitHub session (website) or
+   a wallet signature over `Proof of Dev Connect Lite connect:
+   <owner/repo> (<login>)`. It returns a shown-once Actions secret
+   and two files. The user adds the secret as the repo Actions
+   secret `PROOFOFDEV_SECRET` and commits both files
+   (`.proofofdev/connect.json`, `.github/workflows/proofofdev.yml`)
+   to the production branch, then `POST /api/lite/connect/verify`
+   `{ repo }` activates the connection (the server reads the proof
+   back from GitHub itself). Refusals: `LITE_REPO_NOT_PUBLIC`
+   (private repo — use the App), `LITE_NOT_REPO_OWNER` (v1 is
+   owner-only), `LITE_BRANCH_NOT_PRODUCTION`,
+   `LITE_PROOF_NOT_FOUND` / `LITE_PROOF_MISMATCH` (commit the exact
+   generated file to the production branch).
+2. **Verify**: `POST /api/lite/verify` with the same body as Step 1
+   returns a `verificationToken` marked `via: "lite", purpose:
+   "lock"`. Use it in Steps 2/5 of the lock procedure exactly like
+   an App token.
+3. **Never for launches**: a lite token at `prepare-launch` or
+   `onboard` is refused with `LAUNCH_TOKEN_LITE_NOT_FOR_LAUNCH`, and
+   a lite-registered grant gets **no** `launchVerified` stamp. If
+   the user wants a launch, go back to Step 1 (App) — do not try to
+   route around this.
+
+Lite grants record `connectionVia: "lite"`; their pushes arrive via
+the repo's doorbell workflow and a 6-hourly reconciliation sweep,
+and count through the identical verifier → swarm → CI pipeline.
+Connection health: `GET /api/lite/status?repo=owner/repo`.
 
 ### Launcher enrolment (what verification records)
 

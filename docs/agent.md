@@ -564,6 +564,79 @@ The outcome is recorded on the event record as `ciStatus` (one of
 fail), and is exposed on the push record, push-reviews, and webhook
 responses.
 
+For Connect Lite repos (below) the same reads run through the
+platform's public GitHub reads — there is no installation. Two
+check-run names are always excluded from the gate on every path,
+because they are the platform's own doorbell jobs, not the repo's
+CI: `proofofdev-ring` and `proofofdev-report`.
+
+---
+
+## Connect Lite (public repos, locks only — no GitHub App)
+
+Connect Lite is the no-install connection for **locks on public
+repos**. Instead of the GitHub App, the repo carries a small
+generated Actions workflow that rings a doorbell on every push and
+tag; the platform then reads the commit, diff, and check runs back
+from GitHub's public API itself and runs the **identical** pipeline
+(verifier → reviewer swarm → CI gate → claim → release). The
+workflow is a doorbell, never a data source: a bell can only trigger
+evaluation of a real commit, and a 6-hourly reconciliation sweep
+evaluates anything the bell missed, at the commit's own timestamp —
+deleting the workflow can delay counting, never forge or erase it.
+
+**Scope, exactly:** lite covers LOCKS on PUBLIC repos owned by the
+connected GitHub login. Launches still require the full GitHub App
+verification — a lite token presented at `prepare-launch` or
+`onboard` is refused with `LAUNCH_TOKEN_LITE_NOT_FOR_LAUNCH`, and a
+lite grant never carries the `launchVerified` stamp. Private repos
+and non-owner collaborators use the App path. The wallet↔GitHub
+link requirement is unchanged (it is the identity proof).
+
+### Connect a repo
+
+```bash
+# 1. Start (GitHub session cookie, or a wallet signature over
+#    "Proof of Dev Connect Lite connect: <owner/repo> (<login>)")
+curl -X POST https://api.proofofdev.xyz/api/lite/connect/start \
+  -H 'content-type: application/json' -b '<session cookie>' \
+  -d '{ "repo": "owner/repo", "wallet": "0x…" }'
+# → { connectionId, secret (shown once), files: [
+#     .proofofdev/connect.json, .github/workflows/proofofdev.yml ] }
+
+# 2. In the repo: add the Actions secret PROOFOFDEV_SECRET with the
+#    returned value, and commit both files to the production branch.
+
+# 3. Verify — the platform reads the proof back from GitHub itself.
+curl -X POST https://api.proofofdev.xyz/api/lite/connect/verify \
+  -H 'content-type: application/json' -b '<session cookie>' \
+  -d '{ "repo": "owner/repo" }'
+# → { state: "active", … }
+```
+
+### Verify + lock (the lite gate)
+
+```bash
+curl -X POST https://api.proofofdev.xyz/api/lite/verify \
+  -H 'content-type: application/json' \
+  -d '{ "githubLogin": "owner", "repo": "owner/repo", "wallet": "0x…", "chain": "base" }'
+# → { verified: true, via: "lite", purpose: "lock", verificationToken, … }
+```
+
+Pass that token to `prepare-lock` / `confirm-lock` exactly like an
+App verification token. The registered grant records
+`connectionVia: "lite"` and `installationId: 0`; lock pages show a
+**Connect Lite** badge with the connection's health (`active`, or
+`stale` with a reason: `bell-silence`, `proof-missing`,
+`repo-renamed`, `branch-renamed`, `repo-unreachable`).
+
+Status: `GET /api/lite/status?repo=owner/repo` (also embedded in
+`GET /api/agent/status` and the lock detail for lite grants).
+Credential rotation: `POST /api/lite/rotate`; disconnect:
+`POST /api/lite/disconnect` (both need the owner's GitHub session
+or a signature from the connection's wallet). MCP tools:
+`lite_connect_start`, `lite_connect_verify`, `lite_status`.
+
 ---
 
 ## Health check

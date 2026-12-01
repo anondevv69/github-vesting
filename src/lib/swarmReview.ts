@@ -248,6 +248,11 @@ export type SwarmCandidate = {
    *  "unknown-error") and, on a failure, the failing check names. */
   ciStatus?: string;
   ciFailingChecks?: string[];
+  /** Connect Lite (§5.4): the doorbell workflow's self-reported
+   *  check conclusions — a cross-checked hint, never gate input —
+   *  and whether it disagreed with the gate's own read. */
+  ciHint?: Array<{ name: string; conclusion: string }>;
+  ciHintMismatch?: boolean;
   firstSeenAt: string;
   updatedAt: string;
 };
@@ -379,6 +384,13 @@ export type SwarmPendingPush = {
   platform: "github" | "gitlawb";
   bypassCooldown?: boolean;
   bypassDailyCap?: boolean;
+  /** Connect Lite (§8.2): the event's own timestamp for
+   *  sweep-dispatched candidates — settlement claims with it so a
+   *  backlog settles at its commit times. Absent = wall-clock. */
+  eventTimeMs?: number;
+  /** Connect Lite (§4.6): delivery provenance, carried into the
+   *  settlement's log entry. Absent = App webhook. */
+  via?: "app" | "lite" | "sweep";
   windowOpenedAt: number;
   windowExpiresAt: number;
   storedAt: string;
@@ -701,6 +713,36 @@ export async function noteCiOutcome(
   const candidate = await noteSwarmCandidate({ repo, headSha });
   candidate.ciStatus = ciStatus;
   candidate.ciFailingChecks = ciFailingChecks && ciFailingChecks.length > 0 ? ciFailingChecks : undefined;
+  // Connect Lite (§5.4): record whether a doorbell-reported hint
+  // agreed with the read verdict. Only pass/fail verdicts judge a
+  // hint — "none"/"unknown-*" mean the gate had nothing to compare.
+  if (candidate.ciHint && candidate.ciHint.length > 0 && (ciStatus === "pass" || ciStatus === "fail")) {
+    const hintSaysFailure = candidate.ciHint.some(
+      (h) => h.conclusion === "failure" || h.conclusion === "timed_out" || h.conclusion === "cancelled",
+    );
+    candidate.ciHintMismatch = hintSaysFailure !== (ciStatus === "fail");
+  }
+  await saveCandidate(candidate);
+}
+
+/**
+ * Connect Lite (§5.4): stamp the doorbell workflow's SELF-REPORTED
+ * check conclusions onto the candidate record as a hint. A hint is
+ * never gate input — the gate reads check runs itself. When the
+ * gate later settles the push, noteCiOutcome also records whether
+ * the hint agreed with the read verdict (ci.hintMismatch).
+ */
+export async function noteCiHint(
+  repo: string,
+  headSha: string,
+  reported: Array<{ name: string; conclusion: string }>,
+): Promise<void> {
+  if (!reported || reported.length === 0) return;
+  const candidate = await noteSwarmCandidate({ repo, headSha });
+  candidate.ciHint = reported.map((r) => ({
+    name: String(r.name),
+    conclusion: String(r.conclusion),
+  }));
   await saveCandidate(candidate);
 }
 

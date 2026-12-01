@@ -27,6 +27,10 @@
  *   enrol_reviewer     POST /api/agent/enrol-reviewer (swarm enrolment)
  *   review_queue       GET  /api/agent/review-queue?repo=&reviewerLogin=
  *   review_push        POST /api/agent/review-push   (swarm attestation)
+ *   lite_connect_start POST /api/lite/connect/start  (Connect Lite: public
+ *                                                    repos, LOCKS ONLY)
+ *   lite_connect_verify POST /api/lite/connect/verify (proof readback)
+ *   lite_status        GET  /api/lite/status?repo=
  *
  * Trust notes (same as the API itself — the MCP layer adds no privilege):
  * - Reads are unauthenticated; a wallet address is public information.
@@ -383,6 +387,56 @@ export function createProofofdevServer(rawBase: string): McpServer {
     { githubLogin: z.string().describe("GitHub login to look up") },
     async ({ githubLogin }) =>
       api("GET", `/api/dev/link-wallet/${encodeURIComponent(githubLogin)}`),
+  );
+
+  reg.tool(
+    "lite_connect_start",
+    "Connect Lite — start connecting a PUBLIC GitHub repo for LOCKS without installing the GitHub App. " +
+      "Returns a shown-once Actions secret plus two generated files (.proofofdev/connect.json proof + " +
+      ".github/workflows/proofofdev.yml doorbell workflow) for the repo owner to commit; then call " +
+      "lite_connect_verify. Identity: sign the message \"Proof of Dev Connect Lite connect: <owner/repo> " +
+      "(<githubLogin>)\" with the wallet being connected (or use the website while signed in). Repo must " +
+      "be public, owned by githubLogin, with a production default branch (main/master/production/prod). " +
+      "Connect Lite covers locks ONLY — launches still require the GitHub App gate (verify_github).",
+    {
+      repo: z.string().describe("GitHub repo as owner/repo (public)"),
+      githubLogin: z.string().describe("Repo owner's GitHub login"),
+      wallet: z.string().describe("Wallet linked to the GitHub login (0x…)"),
+      signature: z.string().describe("personal_sign signature from wallet over the connect message"),
+      credential: z.enum(["hmac", "bearer"]).optional().describe("Bell credential kind (default hmac)"),
+    },
+    async ({ repo, githubLogin, wallet, signature, credential }) =>
+      api("POST", "/api/lite/connect/start", {
+        body: { repo, githubLogin, wallet, signature, ...(credential ? { credential } : {}) },
+        wallet,
+      }),
+  );
+
+  reg.tool(
+    "lite_connect_verify",
+    "Connect Lite — finish a connection after the generated proof + workflow files were committed to the " +
+      "repo's production branch. The platform reads the proof back from GitHub itself and activates the " +
+      "connection. Sign \"Proof of Dev Connect Lite verify: <owner/repo> (<connectionId>)\" with the " +
+      "connection's wallet (or use the website while signed in).",
+    {
+      repo: z.string().describe("GitHub repo as owner/repo"),
+      githubLogin: z.string().describe("Repo owner's GitHub login"),
+      wallet: z.string().describe("The connection's wallet (0x…)"),
+      signature: z.string().describe("personal_sign signature from wallet over the verify message"),
+    },
+    async ({ repo, githubLogin, wallet, signature }) =>
+      api("POST", "/api/lite/connect/verify", {
+        body: { repo, githubLogin, wallet, signature },
+        wallet,
+      }),
+  );
+
+  reg.tool(
+    "lite_status",
+    "Connect Lite connection status for a repo: state (active / stale + reason / pending-proof / revoked), " +
+      "last bell, last sweep, bell counters. No auth needed.",
+    { repo: z.string().describe("GitHub repo as owner/repo") },
+    async ({ repo }) => api("GET", `/api/lite/status?repo=${encodeURIComponent(repo)}`),
   );
 
   return server;

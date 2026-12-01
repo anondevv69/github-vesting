@@ -146,10 +146,6 @@ function estimateLines(commits: PushPayload["commits"]): number {
   return count;
 }
 
-function todayDateStr(): string {
-  return new Date().toISOString().slice(0, 10);
-}
-
 /** Timestamp of the most recent accepted push in the log (ignores rejected attempts). */
 async function lastAcceptedPushTs(repoId: string): Promise<number | null> {
   const redis = getRedis();
@@ -172,8 +168,17 @@ export async function verifyPush(
     platform?: "github" | "gitlawb";
     /** Real diff line count (e.g. from a merged PR's file stats) — overrides the per-file estimate. */
     linesOverride?: number;
+    /**
+     * Evaluation clock (Connect Lite §8.2): sweep-dispatched
+     * candidates are judged at their own commit timestamp, so the
+     * daily-cap date and the cooldown comparison use this instead
+     * of wall-clock. Bell/webhook events omit it — their arrival
+     * time IS their event time.
+     */
+    nowMs?: number;
   },
 ): Promise<VerifyResult> {
+  const nowMs = options?.nowMs ?? Date.now();
   const branch = branchFromRef(payload.ref);
 
   // 1. Must target a production branch.
@@ -242,8 +247,9 @@ export async function verifyPush(
     };
   }
 
-  // 6. Check daily cap.
-  const dateStr = todayDateStr();
+  // 6. Check daily cap (charged to the EVALUATION date — the
+  // commit's own day for sweep-dispatched candidates, §8.2).
+  const dateStr = new Date(nowMs).toISOString().slice(0, 10);
   const dailyKey = KEYS.dailyCount(repoId, dateStr);
   const dailyCount = parseInt((await redis.get(dailyKey)) ?? "0", 10);
   if (!options?.bypassDailyCap && dailyCount >= MAX_PUSHES_PER_DAY) {
@@ -260,7 +266,7 @@ export async function verifyPush(
   if (!options?.bypassCooldown) {
     const lastTs = await lastAcceptedPushTs(repoId);
     if (lastTs !== null) {
-      const minutesSince = (Date.now() - lastTs) / 60_000;
+      const minutesSince = (nowMs - lastTs) / 60_000;
       if (minutesSince < MIN_MINUTES_BETWEEN_PUSHES) {
         if (linesEstimate >= COOLDOWN_BYPASS_MIN_LINES) {
           cooldownBypassed = true;
@@ -382,21 +388,28 @@ export async function recordVerifiedPush(
      *  not a branch push — recorded so status surfaces and the
      *  recount can tell the two event kinds apart. */
     event?: { kind: "release"; tag: string };
-    /** Override "now" (tests); defaults to Date.now(). */
+    /** Delivery provenance (Connect Lite §4.6): which path delivered
+     *  this event. Absent = the App webhook (every pre-lite entry). */
+    via?: "app" | "lite" | "sweep";
+    /** Override "now" (tests; sweep evaluation clock, §8.2). When
+     *  provided it also drives the log entry's `ts` and the
+     *  daily-count key's date, so a swept backlog is recorded at
+     *  its own commit times. Defaults to Date.now(). */
     nowMs?: number;
   },
 ): Promise<{ total: number } | { conflict: ClaimConflict }> {
   const headSha = headCommitSha(payload) ?? "unknown";
   const redis = getRedis();
 
-  const dateStr = todayDateStr();
+  const nowMs = opts?.nowMs ?? Date.now();
+  const dateStr = new Date(nowMs).toISOString().slice(0, 10);
   const dailyKey = KEYS.dailyCount(repoId, dateStr);
   const pushCountKey = KEYS.pushCount(repoId);
   const logKey = KEYS.pushLog(repoId);
   const seenKey = KEYS.seenPushShas(repoId);
 
   const logEntry = JSON.stringify({
-    ts: Date.now(),
+    ts: nowMs,
     sha: headSha,
     branch: branchFromRef(payload.ref),
     pusher: payload.pusher.name,
@@ -407,6 +420,7 @@ export async function recordVerifiedPush(
     ...(opts?.swarm ? { swarm: opts.swarm } : {}),
     ...(opts?.ci ? { ci: opts.ci } : {}),
     ...(opts?.event ? { event: opts.event } : {}),
+    ...(opts?.via ? { via: opts.via } : {}),
   });
 
   const result = (await (redis as unknown as {
@@ -425,7 +439,7 @@ export async function recordVerifiedPush(
     MIN_MINUTES_BETWEEN_PUSHES * 60_000,
     opts?.bypassCooldown ? "0" : "1",
     verifyResult.linesEstimate,
-    opts?.nowMs ?? Date.now(),
+    nowMs,
   )) as number;
 
   if (result === -1) return { conflict: "duplicate" };
@@ -439,11 +453,19 @@ export async function recordRejectedPush(
   repoId: string,
   payload: PushPayload,
   verifyResult: Extract<VerifyResult, { accepted: false }>,
-  extra?: { swarm?: SwarmLogInfo; ci?: CiLogInfo; event?: { kind: "release"; tag: string } },
+  extra?: {
+    swarm?: SwarmLogInfo;
+    ci?: CiLogInfo;
+    event?: { kind: "release"; tag: string };
+    /** Delivery provenance (Connect Lite §4.6). Absent = App webhook. */
+    via?: "app" | "lite" | "sweep";
+    /** Evaluation clock (§8.2): the entry's `ts` when provided. */
+    nowMs?: number;
+  },
 ): Promise<void> {
   const headSha = headCommitSha(payload) ?? "unknown";
   const logEntry = JSON.stringify({
-    ts: Date.now(),
+    ts: extra?.nowMs ?? Date.now(),
     sha: headSha,
     branch: branchFromRef(payload.ref),
     pusher: payload.pusher?.name ?? "unknown",
@@ -455,6 +477,7 @@ export async function recordRejectedPush(
     ...(extra?.swarm ? { swarm: extra.swarm } : {}),
     ...(extra?.ci ? { ci: extra.ci } : {}),
     ...(extra?.event ? { event: extra.event } : {}),
+    ...(extra?.via ? { via: extra.via } : {}),
   });
   const redis = getRedis();
   const logKey = KEYS.pushLog(repoId);

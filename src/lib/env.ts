@@ -78,6 +78,22 @@ export const env = {
    * (see tests/e2e/github-fixture.js).
    */
   GITHUB_API_BASE_URL: get("GITHUB_API_BASE_URL", "https://api.github.com"),
+  /**
+   * Connect Lite (§5.3): platform-owned, fine-grained, READ-ONLY token
+   * for the public side of the repoReads seam. It reads only what the
+   * world can read (public repos); it confers no access. Unset →
+   * unauthenticated public reads (60/hour/IP — connect still works,
+   * bells degrade to sweep cadence).
+   */
+  GITHUB_PUBLIC_READ_TOKEN: get("GITHUB_PUBLIC_READ_TOKEN"),
+  /**
+   * Connect Lite (§8): reconciliation sweep cadence per connection.
+   * Decision 2 (Gregory, 2026-12-01): every 6 hours; a connection
+   * whose branch moved with no bell within 24h of the head commit is
+   * marked stale. The sweep LOOP ticks far more often (it processes
+   * due connections); this is the per-connection cadence.
+   */
+  LITE_SWEEP_INTERVAL_MS: parseInt(get("LITE_SWEEP_INTERVAL_MS", "21600000"), 10),
 
   // Oracle signer (hot wallet that calls GitEscrow.release)
   ORACLE_PRIVATE_KEY: get("ORACLE_PRIVATE_KEY"),

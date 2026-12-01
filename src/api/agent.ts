@@ -9,6 +9,7 @@
 
 import type { Request, Response } from "express";
 import { env } from "../lib/env";
+import { getLiteConnection, liteStatusView } from "../lib/liteConnections";
 import {
   fetchGrantsForRecipient,
   fetchGrantStatus,
@@ -160,6 +161,10 @@ export async function handleAgentStatus(req: Request, res: Response): Promise<vo
 
   const { grant, progress, recentPushes } = data;
   const link = statusUrl(grant.repoFullName);
+  // Connect Lite (§11.2): lite grants carry their connection state
+  // so an agent can tell its owner the doorbell is healthy (or not).
+  const liteConn =
+    grant.connectionVia === "lite" ? await getLiteConnection(grant.repoFullName) : null;
   const replyText =
     `GitHub vesting — ${grant.repoFullName}\n` +
     `${progress.verifiedPushCount}/${progress.totalPushesRequired} verified pushes` +
@@ -175,6 +180,7 @@ export async function handleAgentStatus(req: Request, res: Response): Promise<vo
     replyText,
     tweetReply: replyText,
     links: { status: link, lockTx: `${explorerBase}/tx/${grant.onChainTxHash}` },
+    ...(liteConn ? { lite: liteStatusView(liteConn) } : {}),
   });
 }
 
