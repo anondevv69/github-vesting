@@ -25,7 +25,7 @@
  * is rejected by the verifier as docs/lockfiles-only.
  */
 
-import { getGithubApp, resolveInstallationForRepo } from "./githubApp";
+import { repoReader } from "./repoReads";
 import { isMeaningfulFile, type PushPayload } from "./pushVerifier";
 import { computeDiffFingerprint } from "../lib/swarmReview";
 
@@ -106,25 +106,10 @@ export async function resolveMergedPrCredit(
     const owner = repoFullName.slice(0, slash);
     const repo = repoFullName.slice(slash + 1);
 
-    const installation =
-      installationId && installationId > 0
-        ? installationId
-        : await resolveInstallationForRepo(owner, repo);
-    if (!installation) return null;
+    const reader = await repoReader(repoFullName, installationId);
+    if (!reader) return null;
 
-    const app = getGithubApp();
-    const octokit = await app.getInstallationOctokit(installation);
-
-    // NOTE (typing workaround): @octokit/rest's generated route types make
-    // resp.data awkwardly broad in this repo (see pre-existing errors in
-    // githubApp.ts). We cast through unknown to the narrow shapes we read —
-    // runtime behaviour is the standard request() response either way.
-    const prResp = await octokit.request("GET /repos/{owner}/{repo}/pulls/{pull_number}", {
-      owner,
-      repo,
-      pull_number: prNumber,
-    });
-    const pr = prResp.data as unknown as PrApiShape;
+    const pr = (await reader.getPull(prNumber)) as unknown as PrApiShape;
 
     if (!pr.merged_at) return null; // PR exists but was never merged.
 
@@ -134,11 +119,7 @@ export async function resolveMergedPrCredit(
     }
     if (!pr.user?.login) return null;
 
-    const filesResp = await octokit.request(
-      "GET /repos/{owner}/{repo}/pulls/{pull_number}/files",
-      { owner, repo, pull_number: prNumber, per_page: 100 },
-    );
-    const files = filesResp.data as unknown as PrFileApiShape[];
+    const files = (await reader.getPullFiles(prNumber)) as unknown as PrFileApiShape[];
 
     // Cap: only the first 100 files are evaluated (API page size). A PR with
     // >100 files is still credited from its first 100 — noted as a stub-level

@@ -22,7 +22,8 @@ import { prepareLockTransactions, parseVestingChain } from "../lib/lockBuilder";
 import { handleRegister } from "./register";
 import { resolveInstallationForRepo, validateRepoAccess, getRepoInfo } from "../github/githubApp";
 import { normalizeRepoFullName, splitRepo } from "../lib/repoId";
-import { validateLaunchToken } from "../lib/launchGate";
+import { validateLaunchToken, claimsVia, type LaunchVerificationClaims } from "../lib/launchGate";
+import { getLiteConnection } from "../lib/liteConnections";
 import { getRepoClaim } from "../lib/repoClaims";
 import { Octokit } from "@octokit/rest";
 import { fetchBankrTokenInfo } from "./bankr";
@@ -87,7 +88,11 @@ export function extractLaunchToken(req: Request): string {
   ).trim();
 }
 
-async function requireLaunchGate(req: Request, res: Response): Promise<boolean> {
+async function requireLaunchGate(
+  req: Request,
+  res: Response,
+  purpose: "any" | "lock" = "any",
+): Promise<boolean> {
   const wallet = resolveWallet(req);
   const repo = String(req.body?.repo ?? req.body?.repoFullName ?? req.query["repo"] ?? "").trim();
   // Malformed requests keep their existing, more specific 400s downstream.
@@ -109,6 +114,20 @@ async function requireLaunchGate(req: Request, res: Response): Promise<boolean> 
     });
     return false;
   }
+  if (purpose === "any" && claimsVia(verdict.claims) === "lite") {
+    // Defence in depth (Connect Lite §6.2): lock endpoints pass
+    // purpose "lock"; any other gate caller presenting a lite token
+    // is refused like a launch surface.
+    res.status(403).json({
+      ok: false,
+      error:
+        "This repo was verified through Connect Lite, which covers locks only. Launches require the GitHub App verification (POST /api/launch/verify-github).",
+      code: "LAUNCH_TOKEN_LITE_NOT_FOR_LAUNCH",
+    });
+    return false;
+  }
+  // Connect Lite: stash the validated claims for checkLockConnection.
+  (req as Request & { launchClaims?: LaunchVerificationClaims }).launchClaims = verdict.claims;
   return true;
 }
 
@@ -198,6 +217,63 @@ async function checkGithubInstallation(repoFullName: string): Promise<{
   }
 
   return { ok: true, installationId: resolvedId, installUrl };
+}
+
+type LockConnectionOutcome =
+  | { ok: true; installationId: number; connectionVia: "app" | "lite"; liteConnectionId?: string; installUrl: string }
+  | { ok: false; installationId?: number; error: string; hint: string; installUrl: string };
+
+/**
+ * Connect Lite dispatcher (design §6.4): the lock path's connection
+ * check. A validated LITE token routes to the connection record —
+ * the connection must still exist, be the one the token was issued
+ * against, and be active (or stale). Everything else takes the App
+ * installation check, unchanged. A lite grant stores
+ * installationId 0; its reads go through the public seam.
+ */
+async function checkLockConnection(
+  req: Request,
+  repoFullName: string,
+): Promise<LockConnectionOutcome> {
+  const claims = (req as Request & { launchClaims?: LaunchVerificationClaims }).launchClaims;
+  if (claims && claimsVia(claims) === "lite") {
+    const conn = await getLiteConnection(repoFullName);
+    if (
+      !conn ||
+      conn.connectionId !== claims.connectionId ||
+      conn.state === "revoked" ||
+      conn.state === "pending-proof"
+    ) {
+      return {
+        ok: false,
+        error: `Connect Lite connection for ${repoFullName} is no longer active`,
+        hint: "Reconnect the repo with POST /api/lite/connect/start, or install the GitHub App",
+        installUrl: githubAppInstallUrl(),
+      };
+    }
+    return {
+      ok: true,
+      installationId: 0,
+      connectionVia: "lite",
+      liteConnectionId: conn.connectionId,
+      installUrl: githubAppInstallUrl(),
+    };
+  }
+  const gh = await checkGithubInstallation(repoFullName);
+  if (!gh.ok) {
+    return {
+      ok: false,
+      error: gh.error ?? "GitHub App not installed on this repo",
+      hint: gh.hint ?? "Install the app and select this repository, then retry.",
+      installUrl: gh.installUrl,
+    };
+  }
+  return {
+    ok: true,
+    installationId: gh.installationId ?? 0,
+    connectionVia: "app",
+    installUrl: gh.installUrl,
+  };
 }
 
 function parseHumanAmount(raw: string): string | null {
@@ -351,7 +427,7 @@ export async function handleAgentFeeTokens(req: Request, res: Response): Promise
 }
 
 export async function handleAgentPrepareLock(req: Request, res: Response): Promise<void> {
-  if (!(await requireLaunchGate(req, res))) return;
+  if (!(await requireLaunchGate(req, res, "lock"))) return;
   const parsed = await parseLockBody(req);
   if ("error" in parsed) {
     res.status(400).json({ ok: false, error: parsed.error });
@@ -372,7 +448,7 @@ export async function handleAgentPrepareLock(req: Request, res: Response): Promi
     return;
   }
 
-  const gh = await checkGithubInstallation(normalizedRepo);
+  const gh = await checkLockConnection(req, normalizedRepo);
   if (!gh.ok) {
     const replyText =
       `GitHub App required for ${normalizedRepo}.\n` +
@@ -427,6 +503,7 @@ export async function handleAgentPrepareLock(req: Request, res: Response): Promi
       repo: normalizedRepo,
       countMode,
       installationId: gh.installationId,
+      ...(gh.connectionVia === "lite" ? { connectionVia: "lite" as const } : {}),
       ...prep,
       repoClaim: {
         verified: claimVerified,
@@ -453,7 +530,7 @@ export async function handleAgentPrepareLock(req: Request, res: Response): Promi
 }
 
 export async function handleAgentConfirmLock(req: Request, res: Response): Promise<void> {
-  if (!(await requireLaunchGate(req, res))) return;
+  if (!(await requireLaunchGate(req, res, "lock"))) return;
   const wallet = resolveWallet(req);
   if (!wallet) {
     res.status(400).json({ ok: false, error: "wallet required" });
@@ -518,7 +595,7 @@ export async function handleAgentConfirmLock(req: Request, res: Response): Promi
     return;
   }
 
-  const gh = await checkGithubInstallation(normalizedRepo);
+  const gh = await checkLockConnection(req, normalizedRepo);
   const bankrMeta = await fetchBankrTokenInfo(locked.token, chain);
   const chainId = cfg.chainId;
   const chainTokens =

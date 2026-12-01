@@ -251,6 +251,87 @@ const REL_COMPARES = {
   [`${REL_V100}...${REL_V120}`]: { status: "ahead", files: codeFiles("rbc") },
 };
 
+// ─── Connect Lite fixtures ──────────────────────────────────────────
+// Programmable per-repo state for the lite suites (connect / bell /
+// sweep). Everything defaults to the pre-lite behaviour above; the
+// suites drive it through /__test controls:
+//   POST /__test/repo-meta {repo, id?, private?, default_branch?, owner?, gone?}
+//   POST /__test/contents  {repo, path, content|null}   (null deletes)
+//   POST /__test/commits   {repo, commits:[{sha,message,date,authorLogin,parents,files}]}
+//                          (newest first; also moves the branch head)
+//   POST /__test/head      {repo, sha}                  (move head, no bell)
+//   POST /__test/tags      {repo, tags:[{name, sha}]}
+const REPO_META = new Map(); // repo -> {id?, private?, default_branch?, owner?, gone?}
+const CONTENTS = new Map(); // `${repo}@${path}` -> utf8 content
+const COMMITS_BY_REPO = new Map(); // repo -> [commit,...] newest first
+const COMMIT_BY_SHA = new Map(); // sha -> {repo, commit}
+const HEADS = new Map(); // repo -> head sha
+const TAGS_BY_REPO = new Map(); // repo -> [{name, sha}]
+
+function liteCommitShape(c) {
+  return {
+    sha: c.sha,
+    commit: {
+      message: c.message ?? "",
+      committer: { date: c.date ?? "2026-12-01T00:00:00Z", name: c.authorLogin ?? "testauthor" },
+      author: { name: c.authorLogin ?? "testauthor", date: c.date ?? "2026-12-01T00:00:00Z" },
+    },
+    author: { login: c.authorLogin ?? "testauthor", type: c.authorType ?? "User" },
+    parents: (c.parents ?? []).map((sha) => ({ sha })),
+    files: c.files ?? [],
+  };
+}
+
+function liteCompare(repo, base, head) {
+  base = base.toLowerCase();
+  head = head.toLowerCase();
+  // Branch names resolve to the repo's current head (release
+  // reachability compares tag...<branch>).
+  if (!COMMIT_BY_SHA.has(base) && HEADS.has(repo)) base = HEADS.get(repo);
+  if (!COMMIT_BY_SHA.has(head) && HEADS.has(repo)) head = HEADS.get(repo);
+  if (base === head) return { status: "identical", files: [], commits: [], total_commits: 0 };
+  // Walk head's ancestry (following first parents through the map).
+  const chain = [];
+  let cursor = head;
+  const seen = new Set();
+  while (cursor && !seen.has(cursor)) {
+    seen.add(cursor);
+    const entry = COMMIT_BY_SHA.get(cursor);
+    if (!entry) break;
+    if (cursor === base) break;
+    chain.push(entry.commit);
+    cursor = (entry.commit.parents ?? [])[0]?.toLowerCase();
+  }
+  if (cursor === base) {
+    const commits = chain.reverse().map(liteCommitShape);
+    const headEntry = COMMIT_BY_SHA.get(head);
+    return {
+      status: "ahead",
+      files: headEntry ? headEntry.commit.files ?? [] : [],
+      commits,
+      total_commits: commits.length,
+    };
+  }
+  // Is head an ancestor of base? (branch moved backwards)
+  let back = base;
+  const seenBack = new Set();
+  while (back && !seenBack.has(back)) {
+    if (back === head) return { status: "behind", files: [], commits: [], total_commits: 0 };
+    seenBack.add(back);
+    const entry = COMMIT_BY_SHA.get(back);
+    if (!entry) break;
+    back = (entry.commit.parents ?? [])[0]?.toLowerCase();
+  }
+  const headEntry = COMMIT_BY_SHA.get(head);
+  if (!headEntry) return null;
+  return {
+    status: "diverged",
+    files: headEntry.commit.files ?? [],
+    commits: [liteCommitShape(headEntry.commit)],
+    total_commits: 1,
+  };
+}
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://fixture.local");
   const path = url.pathname;
@@ -297,14 +378,95 @@ const server = http.createServer((req, res) => {
     }
     const repoMatch = path.match(/^\/repos\/([^/]+)\/([^/]+)$/);
     if (req.method === "GET" && repoMatch) {
+      const fullName = `${repoMatch[1]}/${repoMatch[2]}`;
+      const meta = REPO_META.get(fullName.toLowerCase()) ?? {};
+      if (meta.gone) return send(404, { message: "Not Found" });
       return send(200, {
-        id: 424242,
-        full_name: `${repoMatch[1]}/${repoMatch[2]}`,
+        id: meta.id ?? 424242,
+        full_name: fullName,
         name: repoMatch[2],
-        private: false,
-        default_branch: "main",
-        owner: { login: repoMatch[1], type: "User" },
+        private: meta.private ?? false,
+        default_branch: meta.default_branch ?? "main",
+        owner: { login: meta.owner ?? repoMatch[1], type: "User" },
       });
+    }
+    // Connect Lite: numeric-id lookup (rename/transfer detection).
+    const byIdMatch = path.match(/^\/repositories\/(\d+)$/);
+    if (req.method === "GET" && byIdMatch) {
+      const wantId = Number(byIdMatch[1]);
+      for (const [name, meta] of REPO_META.entries()) {
+        if ((meta.id ?? 424242) === wantId && !meta.gone) {
+          const [o, r] = name.split("/");
+          return send(200, {
+            id: wantId,
+            full_name: name,
+            name: r,
+            private: meta.private ?? false,
+            default_branch: meta.default_branch ?? "main",
+            owner: { login: meta.owner ?? o, type: "User" },
+          });
+        }
+      }
+      return send(404, { message: "Not Found" });
+    }
+    // Connect Lite test controls.
+    if (req.method === "POST" && path === "/__test/repo-meta") {
+      const key = String(reqBody.repo).toLowerCase();
+      const prev = REPO_META.get(key) ?? {};
+      REPO_META.set(key, { ...prev, ...reqBody, repo: undefined });
+      return send(200, { ok: true });
+    }
+    if (req.method === "POST" && path === "/__test/contents") {
+      const key = `${String(reqBody.repo).toLowerCase()}@${reqBody.path}`;
+      if (reqBody.content === null || reqBody.content === undefined) CONTENTS.delete(key);
+      else CONTENTS.set(key, String(reqBody.content));
+      return send(200, { ok: true });
+    }
+    if (req.method === "POST" && path === "/__test/commits") {
+      const repo = String(reqBody.repo).toLowerCase();
+      const commits = reqBody.commits ?? [];
+      COMMITS_BY_REPO.set(repo, commits);
+      for (const c of commits) {
+        COMMIT_BY_SHA.set(String(c.sha).toLowerCase(), { repo, commit: c });
+      }
+      if (commits.length > 0) HEADS.set(repo, String(commits[0].sha).toLowerCase());
+      return send(200, { ok: true });
+    }
+    if (req.method === "POST" && path === "/__test/head") {
+      HEADS.set(String(reqBody.repo).toLowerCase(), String(reqBody.sha).toLowerCase());
+      return send(200, { ok: true });
+    }
+    if (req.method === "POST" && path === "/__test/tags") {
+      TAGS_BY_REPO.set(String(reqBody.repo).toLowerCase(), reqBody.tags ?? []);
+      return send(200, { ok: true });
+    }
+    // Connect Lite: file contents (proof readback).
+    const contentsMatch = path.match(/^\/repos\/([^/]+)\/([^/]+)\/contents\/(.+)$/);
+    if (req.method === "GET" && contentsMatch) {
+      const repo = `${contentsMatch[1]}/${contentsMatch[2]}`.toLowerCase();
+      const filePath = decodeURIComponent(contentsMatch[3]);
+      const content = CONTENTS.get(`${repo}@${filePath}`);
+      if (content === undefined) return send(404, { message: "Not Found" });
+      return send(200, {
+        type: "file",
+        encoding: "base64",
+        content: Buffer.from(content, "utf8").toString("base64"),
+        path: filePath,
+      });
+    }
+    // Connect Lite: commit list (sweep walk).
+    const commitsListMatch = path.match(/^\/repos\/([^/]+)\/([^/]+)\/commits$/);
+    if (req.method === "GET" && commitsListMatch) {
+      const repo = `${commitsListMatch[1]}/${commitsListMatch[2]}`.toLowerCase();
+      const list = COMMITS_BY_REPO.get(repo) ?? [];
+      return send(200, list.map(liteCommitShape));
+    }
+    // Connect Lite: tag list (sweep releases).
+    const tagsListMatch = path.match(/^\/repos\/([^/]+)\/([^/]+)\/tags$/);
+    if (req.method === "GET" && tagsListMatch) {
+      const repo = `${tagsListMatch[1]}/${tagsListMatch[2]}`.toLowerCase();
+      const tags = TAGS_BY_REPO.get(repo) ?? [];
+      return send(200, tags.map((t) => ({ name: t.name, commit: { sha: t.sha } })));
     }
     const prMatch = path.match(/^\/repos\/([^/]+)\/([^/]+)\/pulls\/(\d+)(\/files)?$/);
     if (req.method === "GET" && prMatch) {
@@ -346,8 +508,15 @@ const server = http.createServer((req, res) => {
     if (req.method === "GET" && refMatch) {
       // Octokit URL-encodes the ref ("tags%2Fv1.1.0").
       const ref = decodeURIComponent(refMatch[3]);
+      const repoKey = `${refMatch[1]}/${refMatch[2]}`.toLowerCase();
+      if (ref.startsWith("heads/")) {
+        const head = HEADS.get(repoKey);
+        if (!head) return send(404, { message: "Not Found" });
+        return send(200, { ref: `refs/${ref}`, object: { sha: head, type: "commit" } });
+      }
       const tagName = ref.replace(/^tags\//, "");
-      const sha = REL_TAGS[`${refMatch[1]}/${refMatch[2]}`]?.[tagName];
+      const liteTag = (TAGS_BY_REPO.get(repoKey) ?? []).find((t) => t.name === tagName);
+      const sha = REL_TAGS[`${refMatch[1]}/${refMatch[2]}`]?.[tagName] ?? liteTag?.sha;
       if (!sha) return send(404, { message: "Not Found" });
       return send(200, {
         ref: `refs/tags/${tagName}`,
@@ -361,11 +530,21 @@ const server = http.createServer((req, res) => {
     const compareMatch = path.match(/^\/repos\/([^/]+)\/([^/]+)\/compare\/(.+)\.\.\.(.+)$/);
     if (req.method === "GET" && compareMatch) {
       const entry = REL_COMPARES[`${compareMatch[3]}...${compareMatch[4]}`];
-      if (!entry) return send(404, { message: "Not Found" });
-      return send(200, { status: entry.status, files: entry.files, total_commits: 1, commits: [] });
+      if (entry) {
+        return send(200, { status: entry.status, files: entry.files, total_commits: 1, commits: [] });
+      }
+      const lite = liteCompare(
+        `${compareMatch[1]}/${compareMatch[2]}`,
+        compareMatch[3],
+        compareMatch[4],
+      );
+      if (!lite) return send(404, { message: "Not Found" });
+      return send(200, lite);
     }
     const commitMatch = path.match(/^\/repos\/([^/]+)\/([^/]+)\/commits\/([^/]+)$/);
     if (req.method === "GET" && commitMatch) {
+      const liteEntry = COMMIT_BY_SHA.get(commitMatch[3].toLowerCase());
+      if (liteEntry) return send(200, liteCommitShape(liteEntry.commit));
       const commit = REL_COMMITS[commitMatch[3].toLowerCase()];
       if (!commit) return send(404, { message: "Not Found" });
       return send(200, commit);

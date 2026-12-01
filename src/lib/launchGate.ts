@@ -55,20 +55,39 @@ import {
   getRepoInfo,
   getCollaboratorPermission,
 } from "../github/githubApp";
+import { getLiteConnection } from "./liteConnections";
+import { publicRepoReader } from "../github/repoReads";
 
 export const LAUNCH_TOKEN_TTL_SEC = 15 * 60;
 
 export type LaunchVerificationClaims = {
-  v: 1;
+  v: 1 | 2;
   githubLogin: string;
   repo: string;
   wallet: string;
   chainId: number;
   installationId: number;
+  /** Connect Lite (design §6.1): how the pair was verified. v1
+   *  tokens predate the field and decode as "app". */
+  via?: "app" | "lite";
+  /** Connect Lite: what the token may be used for. App tokens are
+   *  "any" (today's behaviour); lite tokens are "lock" only and can
+   *  never prepare a launch (Decision 3). v1 decodes as "any". */
+  purpose?: "any" | "lock";
+  /** Connect Lite: the connection the lite token was issued against. */
+  connectionId?: string;
   iat: number;
   exp: number;
   nonce: string;
 };
+
+export function claimsVia(claims: LaunchVerificationClaims): "app" | "lite" {
+  return claims.via === "lite" ? "lite" : "app";
+}
+
+export function claimsPurpose(claims: LaunchVerificationClaims): "any" | "lock" {
+  return claims.purpose === "lock" ? "lock" : "any";
+}
 
 export type VerifyFailure = { ok: false; error: string; code: string };
 export type VerifySuccess = {
@@ -107,7 +126,7 @@ function decodeAndCheckSignature(
   }
   try {
     const claims = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8")) as LaunchVerificationClaims;
-    if (claims.v !== 1 || !claims.githubLogin || !claims.repo || !claims.wallet || !claims.nonce) {
+    if ((claims.v !== 1 && claims.v !== 2) || !claims.githubLogin || !claims.repo || !claims.wallet || !claims.nonce) {
       return fail("Malformed launch verification token payload", "LAUNCH_TOKEN_MALFORMED");
     }
     return { ok: true, claims };
@@ -185,12 +204,14 @@ export async function verifyGithubForLaunch(input: {
 
   const nowSec = Math.floor(Date.now() / 1000);
   const claims: LaunchVerificationClaims = {
-    v: 1,
+    v: 2,
     githubLogin: login,
     repo: repo.toLowerCase(),
     wallet,
     chainId: getVestingChainConfig(input.chain).chainId,
     installationId,
+    via: "app",
+    purpose: "any",
     iat: nowSec,
     exp: nowSec + LAUNCH_TOKEN_TTL_SEC,
     nonce: randomBytes(16).toString("hex"),
@@ -216,15 +237,128 @@ export async function verifyGithubForLaunch(input: {
 }
 
 /**
+ * Connect Lite lock verification (design §6.3): issue a LOCK-purpose
+ * token against an ACTIVE lite connection instead of an App
+ * installation. The identity facts are the same three the App gate
+ * checks — the connection itself is the server-side proof of (a)
+ * repo reachability and (b) ownership (both were proven at connect
+ * time and are re-read here), and (c) the wallet link is re-checked
+ * live. The token can never prepare a launch (Decision 3).
+ */
+export async function verifyGithubForLockLite(input: {
+  githubLogin: string;
+  repo: string;
+  wallet: string;
+  chain: VestingChainKey;
+}): Promise<VerifyOutcome> {
+  const login = String(input.githubLogin ?? "").trim().toLowerCase();
+  const wallet = String(input.wallet ?? "").trim().toLowerCase();
+  const repoRaw = String(input.repo ?? "").trim();
+  if (!login) return fail("githubLogin required", "LAUNCH_VERIFY_BAD_INPUT");
+  if (!repoRaw.includes("/")) return fail("repo required (owner/name)", "LAUNCH_VERIFY_BAD_INPUT");
+  if (!isValidWallet(wallet)) return fail("wallet required (0x…)", "LAUNCH_VERIFY_BAD_INPUT");
+  if (!env.SESSION_SECRET) {
+    return fail("Server is not configured to issue launch verification tokens (SESSION_SECRET unset)", "LAUNCH_VERIFY_UNCONFIGURED");
+  }
+
+  const repo = normalizeRepoFullName(repoRaw);
+  const conn = await getLiteConnection(repo);
+  if (!conn) {
+    return fail(
+      `No Connect Lite connection for ${repo} — connect the repo first (POST /api/lite/connect/start), or install the GitHub App`,
+      "LITE_NOT_CONNECTED",
+    );
+  }
+  if (conn.state === "revoked") {
+    return fail(`Connect Lite connection for ${repo} has been revoked`, "LITE_CONNECTION_INACTIVE");
+  }
+  if (conn.state === "pending-proof") {
+    return fail(
+      `Connect Lite connection for ${repo} is not active yet — commit the proof file and complete POST /api/lite/connect/verify`,
+      "LITE_NOT_CONNECTED",
+    );
+  }
+  if (conn.githubLogin.toLowerCase() !== login || conn.wallet.toLowerCase() !== wallet) {
+    return fail(
+      `Connect Lite connection for ${repo} is bound to @${conn.githubLogin} / ${conn.wallet}, not @${login} / ${wallet}`,
+      "LITE_CONNECTION_MISMATCH",
+    );
+  }
+  if (!(await isWalletLinked(login, wallet))) {
+    return fail(
+      `Wallet ${wallet} is not linked to GitHub login @${login} — link the wallet first (POST /api/dev/link-wallet/* or the agent magic-link flow), then verify again`,
+      "LAUNCH_WALLET_NOT_LINKED",
+    );
+  }
+  // The repo must still be the repo the connection proved: public,
+  // same numeric id, same owner (§6.3 step 4).
+  try {
+    const info = await publicRepoReader(repo).getRepo();
+    if (
+      info.private ||
+      info.id !== conn.githubRepoId ||
+      (info.owner?.login ?? "").toLowerCase() !== login
+    ) {
+      return fail(
+        `${repo} no longer matches its Connect Lite connection (transferred, renamed, or made private) — reconnect the repo`,
+        "LITE_REPO_CHANGED",
+      );
+    }
+  } catch {
+    return fail(
+      `${repo} could not be read back from GitHub — reconnect the repo`,
+      "LITE_REPO_CHANGED",
+    );
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const claims: LaunchVerificationClaims = {
+    v: 2,
+    githubLogin: login,
+    repo: repo.toLowerCase(),
+    wallet,
+    chainId: getVestingChainConfig(input.chain).chainId,
+    installationId: 0,
+    via: "lite",
+    purpose: "lock",
+    connectionId: conn.connectionId,
+    iat: nowSec,
+    exp: nowSec + LAUNCH_TOKEN_TTL_SEC,
+    nonce: randomBytes(16).toString("hex"),
+  };
+  const token = encodeToken(claims);
+  const redis = getRedis();
+  await redis.set(
+    KEYS.launchVerifyNonce(claims.nonce),
+    JSON.stringify(claims),
+    "EX",
+    LAUNCH_TOKEN_TTL_SEC,
+  );
+  await redis.set(
+    KEYS.launchVerificationRecord(claims.repo, claims.wallet),
+    JSON.stringify({ ...claims, tokenIssuedAt: new Date(nowSec * 1000).toISOString() }),
+    "EX",
+    LAUNCH_TOKEN_TTL_SEC,
+  );
+  return { ok: true, token, claims, expiresAt: new Date(claims.exp * 1000).toISOString() };
+}
+
+/**
  * Validate a presented token for an exact {repo, wallet, chain} use.
  * Check order is deliberate: signature → expiry → binding → issuance
  * record, so each failure mode reports its own precise reason.
+ *
+ * `forLaunch` (prepare-launch / onboard): a Connect Lite token is
+ * refused with LAUNCH_TOKEN_LITE_NOT_FOR_LAUNCH — lite covers locks
+ * only (Decision 3). The no-token LAUNCH_VERIFICATION_REQUIRED
+ * behaviour is byte-for-byte unchanged.
  */
 export async function validateLaunchToken(input: {
   token: string;
   repo: string;
   wallet: string;
   chain: VestingChainKey;
+  forLaunch?: boolean;
 }): Promise<{ ok: true; claims: LaunchVerificationClaims } | VerifyFailure> {
   const token = String(input.token ?? "").trim();
   if (!token) {
@@ -282,6 +416,16 @@ export async function validateLaunchToken(input: {
     }
   } catch {
     return fail("Launch verification issuance record is unreadable — verify again", "LAUNCH_TOKEN_RECORD_MISMATCH");
+  }
+
+  // Connect Lite (Decision 3): a lite token is purpose-bound to
+  // locks. Launch surfaces refuse it with its own precise code; the
+  // token itself is valid, it is simply not a launch verification.
+  if (input.forLaunch && claimsVia(claims) === "lite") {
+    return fail(
+      "This repo was verified through Connect Lite, which covers locks only. Launches require the GitHub App verification (POST /api/launch/verify-github).",
+      "LAUNCH_TOKEN_LITE_NOT_FOR_LAUNCH",
+    );
   }
 
   return { ok: true, claims };

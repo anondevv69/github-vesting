@@ -132,6 +132,24 @@ export const KEYS = {
    *  once at settlement (idempotency record for outcome marking). */
   swarmReviewOutcomes: (repoFullName: string, headSha: string) =>
     `vesting:swarm_review_outcomes:${repoFullName.toLowerCase()}:${headSha.toLowerCase()}`,
+  /** Connect Lite (§9.2): the connection record for one repo. */
+  liteConnection: (repoFullName: string) =>
+    `vesting:lite_conn:${repoFullName.toLowerCase()}`,
+  /** Connect Lite: connectionId → repo name; the bell's rename-proof lookup (§4.2). */
+  liteConnectionById: (connectionId: string) =>
+    `vesting:lite_conn_by_id:${connectionId}`,
+  /** Connect Lite: SET of connected repo names (sweep enumeration). */
+  liteConnectionIndex: () => `vesting:lite_conn_index`,
+  /** Connect Lite: an issued proof nonce (TTL 24h). */
+  liteProofNonce: (nonce: string) => `vesting:lite_proof_nonce:${nonce}`,
+  /** Connect Lite: bell replay dedupe, per (connection, run, attempt), 24h TTL. */
+  liteBellDedupe: (connectionId: string, runId: number, attempt: number) =>
+    `vesting:lite_bell:${connectionId}:${runId}:${attempt}`,
+  /** Connect Lite: per-connection bell token bucket (§3.4). */
+  liteBellBucket: (connectionId: string) => `vesting:lite_bell_bucket:${connectionId}`,
+  /** Connect Lite: per-repo dispatch lock (§4.5). */
+  liteDispatchLock: (repoFullName: string) =>
+    `vesting:lite_dispatch_lock:${repoFullName.toLowerCase()}`,
 };
 
 export type LaunchOnboardingStatus =
@@ -236,6 +254,14 @@ export type GrantRecord = {
    *  Chosen at prepare-lock / prepare-launch and recorded here; the
    *  repo pipeline follows its PRIMARY grant's mode. */
   countMode?: "pushes" | "releases";
+  /** Connect Lite (design §6.5): how this grant's repo events reach
+   *  the platform. Unset/"app" on every pre-lite grant. Lite grants
+   *  carry installationId 0 — every read for the repo goes through
+   *  the public side of the repoReads seam. */
+  connectionVia?: "app" | "lite";
+  /** Connect Lite: the LiteConnection this grant was verified
+   *  through (lite grants only). */
+  liteConnectionId?: string;
   /** Reviewer swarm: LEGACY opt-in flag — IGNORED since 2026-11-26.
    *  Gregory's adopted rule makes swarm review mandatory for every
    *  grant (verifier first, then a 6h review window with a verifier

@@ -65,11 +65,21 @@ import {
   handleGetPushReviews,
 } from "./api/swarmReview";
 import { settlePendingSwarmPushes } from "./github/processPush";
+import {
+  handleLiteConnectStart,
+  handleLiteConnectVerify,
+  handleLiteVerify,
+  handleLiteStatus,
+  handleLiteRotate,
+  handleLiteDisconnect,
+} from "./api/liteConnect";
+import { handleLiteBell } from "./github/liteBell";
+import { runLiteSweep } from "./github/liteSweep";
 import { swarmReviewWindowHours, SWARM_SETTLE_INTERVAL_MS, SWARM_QUORUM } from "./lib/swarmReview";
 
 const app = express();
 
-const WEBHOOK_PATHS = new Set(["/api/webhook/github", "/api/webhook/gitlawb"]);
+const WEBHOOK_PATHS = new Set(["/api/webhook/github", "/api/webhook/gitlawb", "/api/lite/bell"]);
 
 function isWebhookPath(path: string): boolean {
   return WEBHOOK_PATHS.has(path);
@@ -138,6 +148,7 @@ app.get("/health", (_req, res) => {
     // push opens a review window of this many hours; quorum PASS
     // counts it early, expiry with no FAIL counts it via the verifier.
     swarmReview: { mandatory: true, windowHours: swarmReviewWindowHours(), quorum: SWARM_QUORUM },
+    connectLite: { enabled: true, sweepIntervalMs: env.LITE_SWEEP_INTERVAL_MS },
     ts: new Date().toISOString(),
   });
 });
@@ -227,6 +238,15 @@ app.post("/api/launch/count-attestation", (req, res) => void handleCountAttestat
 app.get("/api/launch/enrollment", (req, res) => void handleLaunchEnrollmentLookup(req, res));
 app.get("/api/launch/projects", (req, res) => void handleLaunchedProjects(req, res));
 
+// ─── Connect Lite (public repos, locks only — design AUTO-CONNECT-LITE) ─────
+app.post("/api/lite/connect/start", (req, res) => void handleLiteConnectStart(req, res));
+app.post("/api/lite/connect/verify", (req, res) => void handleLiteConnectVerify(req, res));
+app.post("/api/lite/verify", (req, res) => void handleLiteVerify(req, res));
+app.get("/api/lite/status", (req, res) => void handleLiteStatus(req, res));
+app.post("/api/lite/rotate", (req, res) => void handleLiteRotate(req, res));
+app.post("/api/lite/disconnect", (req, res) => void handleLiteDisconnect(req, res));
+app.post("/api/lite/bell", (req, res) => void handleLiteBell(req, res));
+
 // ─── Bankr agent API (for @bankrbot skill) ───────────────────────────────────
 app.get("/api/agent/briefing", (req, res) => void handleAgentBriefing(req, res));
 app.get("/api/agent/grants", (req, res) => void handleAgentGrants(req, res));
@@ -293,6 +313,22 @@ if (process.env.SWARM_SETTLER_DISABLED !== "1") {
   timer.unref();
   console.log(
     `[github-vesting] Swarm settler running every ${SWARM_SETTLE_INTERVAL_MS}ms (review window ${swarmReviewWindowHours()}h)`,
+  );
+}
+
+// ─── Connect Lite reconciliation sweep ────────────────────────────────────────
+// Walks every lite connection's production branch on GitHub and runs
+// missed events through the identical counting pipeline (design §8).
+// Disable with LITE_SWEEP_DISABLED=1.
+if (process.env.LITE_SWEEP_DISABLED !== "1") {
+  const liteTimer = setInterval(() => {
+    void runLiteSweep().catch((err) =>
+      console.warn("[liteSweep] pass failed (will retry):", err),
+    );
+  }, Math.min(60_000, env.LITE_SWEEP_INTERVAL_MS));
+  liteTimer.unref();
+  console.log(
+    `[github-vesting] Connect Lite sweep armed (per-connection cadence ${env.LITE_SWEEP_INTERVAL_MS}ms)`,
   );
 }
 

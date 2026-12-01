@@ -45,6 +45,7 @@ import {
   noteSwarmWindow,
   noteSwarmCounted,
   noteCiOutcome,
+  noteCiHint,
   markReviewOutcomes,
   quorumReviewers,
   recordCountedFingerprint,
@@ -176,6 +177,14 @@ async function evaluateAndRecordPush(args: {
   ciGate?: { installationId?: number };
   /** Release tag name (§36): stamps the log entry as a release event. */
   eventTag?: string;
+  /** Connect Lite (§8.2): evaluation clock for sweep-dispatched
+   *  candidates (their own commit timestamp). Absent = wall-clock. */
+  eventTimeMs?: number;
+  /** Connect Lite (§4.6): delivery provenance for the log entry. */
+  via?: "app" | "lite" | "sweep";
+  /** Connect Lite (§5.4): the doorbell workflow's self-reported
+   *  check conclusions — stamped as a hint, never gate input. */
+  ciHint?: Array<{ name: string; conclusion: string }>;
 }): Promise<EvaluatedPush> {
   const { repoId, payload } = args;
   const eventStamp = args.eventTag
@@ -207,11 +216,28 @@ async function evaluateAndRecordPush(args: {
     ...(args.bypassCooldown ? { bypassCooldown: true } : {}),
     ...(args.bypassDailyCap ? { bypassDailyCap: true } : {}),
     ...(linesOverride !== undefined ? { linesOverride } : {}),
+    ...(args.eventTimeMs !== undefined ? { nowMs: args.eventTimeMs } : {}),
   });
 
   if (!verifyResult.accepted) {
-    await recordRejectedPush(repoId, effectivePayload, verifyResult, eventStamp);
+    await recordRejectedPush(repoId, effectivePayload, verifyResult, {
+      ...eventStamp,
+      ...(args.via ? { via: args.via } : {}),
+      ...(args.eventTimeMs !== undefined ? { nowMs: args.eventTimeMs } : {}),
+    });
     return { accepted: false, reason: verifyResult.reason };
+  }
+
+  // Connect Lite (§5.4): a doorbell-reported CI hint is stamped on
+  // the candidate record for later cross-checking. It is NEVER gate
+  // input — the CI gate below reads check runs itself.
+  if (args.ciHint && args.ciHint.length > 0) {
+    const hintSha = effectiveHeadSha(effectivePayload);
+    if (hintSha) {
+      await noteCiHint(args.repoFullName, hintSha, args.ciHint).catch((err) =>
+        console.warn("[processPush] noteCiHint failed:", err),
+      );
+    }
   }
 
   // Reviewer swarm: the mandatory gate between verifier acceptance
@@ -242,7 +268,12 @@ async function evaluateAndRecordPush(args: {
           reason: gate.reason,
           linesEstimate: verifyResult.linesEstimate,
         },
-        { ...(swarmInfo ? { swarm: swarmInfo } : {}), ...eventStamp },
+        {
+          ...(swarmInfo ? { swarm: swarmInfo } : {}),
+          ...eventStamp,
+          ...(args.via ? { via: args.via } : {}),
+          ...(args.eventTimeMs !== undefined ? { nowMs: args.eventTimeMs } : {}),
+        },
       );
       return { accepted: false, reason: gate.reason };
     }
@@ -285,6 +316,8 @@ async function evaluateAndRecordPush(args: {
           ...(swarmInfo ? { swarm: swarmInfo } : {}),
           ci: { status: "fail", failingChecks: ci.failingChecks },
           ...eventStamp,
+          ...(args.via ? { via: args.via } : {}),
+          ...(args.eventTimeMs !== undefined ? { nowMs: args.eventTimeMs } : {}),
         },
       );
       return { accepted: false, reason: ci.reason };
@@ -307,6 +340,8 @@ async function evaluateAndRecordPush(args: {
         platform: args.platform,
         ...(args.bypassCooldown ? { bypassCooldown: true } : {}),
         ...(args.bypassDailyCap ? { bypassDailyCap: true } : {}),
+        ...(args.eventTimeMs !== undefined ? { eventTimeMs: args.eventTimeMs } : {}),
+        ...(args.via ? { via: args.via } : {}),
         windowOpenedAt: swarmInfo?.windowOpenedAt ?? now,
         windowExpiresAt: swarmInfo?.windowExpiresAt ?? now + SWARM_REVIEW_WINDOW_MS,
         storedAt: new Date().toISOString(),
@@ -348,6 +383,8 @@ async function evaluateAndRecordPush(args: {
     ...(swarmInfo ? { swarm: swarmInfo } : {}),
     ...(ciStamp ? { ci: ciStamp } : {}),
     ...eventStamp,
+    ...(args.via ? { via: args.via } : {}),
+    ...(args.eventTimeMs !== undefined ? { nowMs: args.eventTimeMs } : {}),
   });
   if ("conflict" in claim) {
     // Lost the atomic claim. "duplicate": a concurrent delivery of
@@ -371,7 +408,11 @@ async function evaluateAndRecordPush(args: {
         reason,
         linesEstimate: verifyResult.linesEstimate,
       },
-      eventStamp,
+      {
+        ...eventStamp,
+        ...(args.via ? { via: args.via } : {}),
+        ...(args.eventTimeMs !== undefined ? { nowMs: args.eventTimeMs } : {}),
+      },
     );
     return { accepted: false, reason };
   }
@@ -641,6 +682,13 @@ export async function resolvePendingPush(
   const eventStamp = releaseInfo
     ? { event: { kind: "release" as const, tag: releaseInfo.tag } }
     : {};
+  // Connect Lite (§8.2/§4.6): a sweep-dispatched pending settles at
+  // its own event time with its provenance stamped; wall-clock and
+  // no stamp for every pre-lite record.
+  const deliveryStamp = {
+    ...(pending.via ? { via: pending.via } : {}),
+    ...(pending.eventTimeMs !== undefined ? { nowMs: pending.eventTimeMs } : {}),
+  };
   const prCredit: MergedPrCredit | null = pending.prCredit
     ? ({ ...pending.prCredit, payload } as unknown as MergedPrCredit)
     : pending.releaseCredit
@@ -686,6 +734,7 @@ export async function resolvePendingPush(
           met: false,
         }),
         ...eventStamp,
+        ...deliveryStamp,
       },
     );
     await deletePendingPush(grant.repoFullName, headSha);
@@ -751,6 +800,7 @@ export async function resolvePendingPush(
           }),
           ci: { status: "fail", failingChecks: ci.failingChecks },
           ...eventStamp,
+          ...deliveryStamp,
         },
       );
       await deletePendingPush(grant.repoFullName, headSha);
@@ -790,6 +840,8 @@ export async function resolvePendingPush(
       }),
       ...(ciStamp ? { ci: ciStamp } : {}),
       ...eventStamp,
+      ...(pending.via ? { via: pending.via } : {}),
+      ...(pending.eventTimeMs !== undefined ? { nowMs: pending.eventTimeMs } : {}),
     },
   );
   await deletePendingPush(grant.repoFullName, headSha);
@@ -827,6 +879,7 @@ export async function resolvePendingPush(
           windowExpiresAt: verdict.windowExpiresAt,
         }),
         ...eventStamp,
+        ...deliveryStamp,
       },
     );
     return { accepted: false, reason, swarm: { quorum: verdict.quorum } };
@@ -918,9 +971,29 @@ export async function settlePendingSwarmPushes(): Promise<{
   let settled = 0;
   let vetoed = 0;
   let stillPending = 0;
+  // Resolve in EVENT-TIME order (Connect Lite Appendix C): the
+  // reconciliation sweep dispatches backlogged candidates in
+  // chronological order, but the pending index is a Redis set — if a
+  // later event settled first, an earlier event's atomic claim would
+  // conflict against the later accepted timestamp and be lost.
+  // Sorting by the event's own timestamp (falling back to window
+  // open time for live-delivered pushes, whose order is already
+  // chronological) makes settlement order match event order. This
+  // does not change single-pending behaviour.
+  const loaded: Array<{
+    ref: { repo: string; headSha: string };
+    pending: Awaited<ReturnType<typeof loadPendingPush>>;
+  }> = [];
   for (const ref of refs) {
+    loaded.push({ ref, pending: await loadPendingPush(ref.repo, ref.headSha) });
+  }
+  loaded.sort((a, b) => {
+    const ta = a.pending?.eventTimeMs ?? a.pending?.windowOpenedAt ?? 0;
+    const tb = b.pending?.eventTimeMs ?? b.pending?.windowOpenedAt ?? 0;
+    return ta - tb;
+  });
+  for (const { ref, pending } of loaded) {
     try {
-      const pending = await loadPendingPush(ref.repo, ref.headSha);
       if (!pending) {
         // Stale index member (record expired): prune it.
         await deletePendingPush(ref.repo, ref.headSha);
@@ -961,6 +1034,10 @@ function buildSwarmGate(args: {
   /** Release events (§36): identity comes from the release credit,
    *  and the pending record stores it instead of a PR credit. */
   releaseCredit?: SwarmPendingPush["releaseCredit"];
+  /** Connect Lite (§8.2/§4.6): carried onto the pending record so
+   *  settlement claims at the event's own time with its provenance. */
+  eventTimeMs?: number;
+  via?: "app" | "lite" | "sweep";
 }): SwarmGateFn {
   const { grant } = args;
   return async ({ prCredit, effectivePayload, verifyResult }) => {
@@ -1016,6 +1093,8 @@ function buildSwarmGate(args: {
       platform: args.platform,
       ...(args.bypassCooldown ? { bypassCooldown: true } : {}),
       ...(args.bypassDailyCap ? { bypassDailyCap: true } : {}),
+      ...(args.eventTimeMs !== undefined ? { eventTimeMs: args.eventTimeMs } : {}),
+      ...(args.via ? { via: args.via } : {}),
       windowOpenedAt: verdict.windowOpenedAt,
       windowExpiresAt: verdict.windowExpiresAt,
       storedAt: new Date().toISOString(),
@@ -1047,7 +1126,17 @@ function buildSwarmGate(args: {
 export async function processPushForGrant(
   grant: GrantRecord,
   payload: PushPayload,
-  options?: { bypassCooldown?: boolean; bypassDailyCap?: boolean; platform?: "github" | "gitlawb" },
+  options?: {
+    bypassCooldown?: boolean;
+    bypassDailyCap?: boolean;
+    platform?: "github" | "gitlawb";
+    /** Connect Lite (§4.6): delivery provenance for log entries. */
+    via?: "app" | "lite" | "sweep";
+    /** Connect Lite (§8.2): evaluation clock (sweep candidates). */
+    eventTimeMs?: number;
+    /** Connect Lite (§5.4): doorbell-reported check conclusions. */
+    ciHint?: Array<{ name: string; conclusion: string }>;
+  },
 ): Promise<PushProcessResult> {
   const repoId = grant.repoId;
   const platform = options?.platform ?? grant.platform ?? "github";
@@ -1073,6 +1162,9 @@ export async function processPushForGrant(
     platform,
     bypassCooldown: options?.bypassCooldown,
     bypassDailyCap: options?.bypassDailyCap,
+    ...(options?.eventTimeMs !== undefined ? { eventTimeMs: options.eventTimeMs } : {}),
+    ...(options?.via ? { via: options.via } : {}),
+    ...(options?.ciHint ? { ciHint: options.ciHint } : {}),
     // CI gate (§36): GitHub-platform grants only — the gate reads
     // GitHub check runs for the head SHA at settlement.
     ...(platform === "github" ? { ciGate: { installationId: grant.installationId } } : {}),
@@ -1081,6 +1173,8 @@ export async function processPushForGrant(
       platform,
       bypassCooldown: options?.bypassCooldown,
       bypassDailyCap: options?.bypassDailyCap,
+      ...(options?.eventTimeMs !== undefined ? { eventTimeMs: options.eventTimeMs } : {}),
+      ...(options?.via ? { via: options.via } : {}),
       onQuorum: (q) => {
         swarmQuorum = q;
       },
@@ -1134,6 +1228,12 @@ export async function processPushForGrant(
 export async function processReleaseForGrant(
   grant: GrantRecord,
   payload: PushPayload,
+  options?: {
+    /** Connect Lite (§4.6): delivery provenance for log entries. */
+    via?: "app" | "lite" | "sweep";
+    /** Connect Lite (§8.2): evaluation clock (sweep candidates). */
+    eventTimeMs?: number;
+  },
 ): Promise<PushProcessResult> {
   const repoId = grant.repoId;
   const tagName = payload.ref.replace("refs/tags/", "");
@@ -1186,7 +1286,11 @@ export async function processReleaseForGrant(
           repoId,
           skeleton,
           { accepted: false, reason: resolved.reason, linesEstimate: 0 },
-          { event: { kind: "release", tag: tagName } },
+          {
+            event: { kind: "release", tag: tagName },
+            ...(options?.via ? { via: options.via } : {}),
+            ...(options?.eventTimeMs !== undefined ? { nowMs: options.eventTimeMs } : {}),
+          },
         ).catch(() => {});
       }
     }
@@ -1246,10 +1350,14 @@ export async function processReleaseForGrant(
     releaseCredit,
     eventTag: resolved.tagName,
     ciGate: { installationId: grant.installationId },
+    ...(options?.eventTimeMs !== undefined ? { eventTimeMs: options.eventTimeMs } : {}),
+    ...(options?.via ? { via: options.via } : {}),
     swarmGate: buildSwarmGate({
       grant,
       platform: "github",
       releaseCredit,
+      ...(options?.eventTimeMs !== undefined ? { eventTimeMs: options.eventTimeMs } : {}),
+      ...(options?.via ? { via: options.via } : {}),
       onQuorum: (q) => {
         swarmQuorum = q;
       },

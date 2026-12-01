@@ -32,7 +32,8 @@ async function main() {
   await mintTx.wait();
   const approveTx = await ptk.connect(recipient).approve(state.gitEscrow, amount);
   await approveTx.wait();
-  const lockTx = await escrow.connect(recipient).lock(repoId, tokenAddr, amount, 2, 1);
+  const totalPushes = Number(process.env.LOCK_TOTAL_PUSHES ?? 2);
+  const lockTx = await escrow.connect(recipient).lock(repoId, tokenAddr, amount, totalPushes, 1);
   const receipt = await lockTx.wait();
   const block = await ethers.provider.getBlock(receipt!.blockNumber);
   console.log("repo:", repo, "repoId:", repoId, "blockTimestamp:", block?.timestamp);

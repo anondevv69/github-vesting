@@ -10,6 +10,7 @@ import { parseWei } from "../lib/wei";
 import { getDevProfile } from "./devProfile";
 import { fetchBankrTokenInfo } from "./bankr";
 import { getRepoClaim } from "../lib/repoClaims";
+import { getLiteConnection, liteStatusView } from "../lib/liteConnections";
 import { listLinkedWallets } from "../lib/devWallets";
 import { detectChainFromLockTx } from "../lib/detectGrantChain";
 
@@ -280,6 +281,15 @@ export async function handleLockDetail(req: Request, res: Response): Promise<voi
   const bankr = await fetchBankrTokenInfo(resolvedGrant.token, resolvedGrant.chain);
   const repoClaim = await getRepoClaim(repoFullName);
 
+  // Connect Lite (§11.2): lite-connected repos carry their
+  // connection view on the lock detail — the badge + health line
+  // the site renders. App-path repos get no block (unchanged shape).
+  const liteConn =
+    resolvedGrant.connectionVia === "lite"
+      ? await getLiteConnection(resolvedGrant.repoFullName)
+      : null;
+  const lite = liteConn ? liteStatusView(liteConn) : undefined;
+
   const feeRecipientWallet = bankr?.feeRecipient?.wallet?.toLowerCase();
   let feeRecipientLink: {
     linked: boolean;
@@ -315,5 +325,6 @@ export async function handleLockDetail(req: Request, res: Response): Promise<voi
     totalTokenLockedFormatted: formatTokenAmount(totalTokenLocked.toString()),
     bankr,
     feeRecipientLink,
+    ...(lite ? { lite } : {}),
   });
 }

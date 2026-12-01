@@ -152,7 +152,7 @@ export async function handlePrepareLaunch(req: Request, res: Response): Promise<
     return;
   }
 
-  const verdict = await validateLaunchToken({ token, repo, wallet, chain });
+  const verdict = await validateLaunchToken({ token, repo, wallet, chain, forLaunch: true });
   if (!verdict.ok) {
     res.status(403).json({ ok: false, error: verdict.error, code: verdict.code });
     return;
@@ -417,7 +417,7 @@ export async function handleLaunchOnboard(req: Request, res: Response): Promise<
     return;
   }
 
-  const verdict = await validateLaunchToken({ token, repo, wallet, chain });
+  const verdict = await validateLaunchToken({ token, repo, wallet, chain, forLaunch: true });
   if (!verdict.ok) {
     res.status(403).json({ ok: false, error: verdict.error, code: verdict.code });
     return;
