@@ -153,6 +153,26 @@ const CASES = {
     added: codeFiles("cn", 11),
     modified: [],
   },
+  // §39 settler-deferral suite cases: PRs #60/#61 (the §33 pair)
+  // and #64 (deferral + CI composition). Small diffs in the fixture.
+  swarm60: {
+    after: "60".repeat(20),
+    message: "feat: deferral case one (#60)",
+    added: codeFiles("d1", 2),
+    modified: [],
+  },
+  swarm61: {
+    after: "61".repeat(20),
+    message: "feat: deferral case two (#61)",
+    added: codeFiles("d2", 2),
+    modified: [],
+  },
+  swarm64: {
+    after: "64".repeat(20),
+    message: "feat: deferral plus CI case (#64)",
+    added: codeFiles("d4", 2),
+    modified: [],
+  },
   // §36 reputation suite cases: PRs #55/#56/#57.
   swarm55: {
     after: "55".repeat(20),

@@ -15,7 +15,7 @@ import {
   type SwarmLogInfo,
   type VerifyResult,
 } from "./pushVerifier";
-import { evaluateCiGate, type CiStatus } from "./ciChecks";
+import { evaluateCiGate, CI_PENDING_MAX_MS, type CiStatus } from "./ciChecks";
 import {
   parseSemverTag,
   resolveReleaseEvent,
@@ -85,6 +85,14 @@ export type PushProcessResult = {
   };
   /** CI gate outcome (§36), when the gate was consulted. */
   ci?: { status: CiStatus; failingChecks?: string[] };
+  /**
+   * Claim-conflict deferral (§39): present when the push stays
+   * pending because settlement's atomic claim lost a transient
+   * race (cooldown / daily cap). The settler retries the push
+   * until the conflict clears or the 24h-from-window-open horizon
+   * ends it as a recorded rejection.
+   */
+  claimDeferred?: { conflict: "cooldown" | "daily-cap"; attempts: number };
   /** Release identity (§36), when the counted event was a release tag. */
   releaseEvent?: { tag: string; version: string };
 };
@@ -664,10 +672,15 @@ function swarmLogInfo(args: {
  * Re-evaluate ONE pending (in-window) push against the current gate
  * state and finalise it when the gate resolves: count it (quorum or
  * expired window), veto it (FAIL / duplicate), or leave it pending.
- * Invoked from webhook redeliveries, review submissions, and the
- * platform settler — all three run this same counting code, and the
- * atomic claim in recordVerifiedPush arbitrates any race between
- * them, so a push can never count (or pay) twice.
+ * A count verdict whose atomic claim loses a transient cooldown /
+ * daily-cap race ALSO leaves it pending — stamped claimDeferred
+ * (§39) — for settler retry inside the 24h-from-window-open
+ * horizon; only a conflict that outlives the horizon finalises as
+ * a rejection. Invoked from webhook redeliveries, review
+ * submissions, and the platform settler — all three run this same
+ * counting code, and the atomic claim in recordVerifiedPush
+ * arbitrates any race between them, so a push can never count
+ * (or pay) twice.
  */
 export async function resolvePendingPush(
   grant: GrantRecord,
@@ -844,12 +857,12 @@ export async function resolvePendingPush(
       ...(pending.eventTimeMs !== undefined ? { nowMs: pending.eventTimeMs } : {}),
     },
   );
-  await deletePendingPush(grant.repoFullName, headSha);
   if ("conflict" in claim) {
     if (claim.conflict === "duplicate") {
       // A concurrent evaluation already counted this push and ran the
       // settlement tail there. Nothing more to do — and nothing to
       // log: the counted entry already exists.
+      await deletePendingPush(grant.repoFullName, headSha);
       return {
         accepted: false,
         reason: "Duplicate push — already counted by a concurrent settlement",
@@ -857,14 +870,58 @@ export async function resolvePendingPush(
       };
     }
     // A different push won the last daily-cap slot / the cooldown
-    // window while this push waited out its review window. The claim
-    // is the authoritative guard, so the push does not count; the
-    // rejection is logged like any other (the recount replays the
+    // window while this push waited out its review window. Both
+    // conflicts are TRANSIENT by nature — the cooldown expires, the
+    // cap's date rolls over — and the claim recorded nothing (the
+    // SHA is unclaimed), so the push can still count when the race
+    // clears. §39 (Gregory's adopted fix for the §33 settler race):
+    // KEEP the pending record, stamp the deferral, and let the
+    // settler retry it in event-time order. The record is deleted
+    // and the rejection recorded ONLY when the conflict outlives
+    // the deferral horizon — 24h from window open, the CI gate's
+    // horizon — so a deferred push never waits forever and never
+    // silently drops. Before §39 this branch deleted the record
+    // first and terminally rejected the push (pod-money-test's
+    // abbbde6e, 2026-11-27, counted only after a manual webhook
+    // redelivery).
+    const nowMs = Date.now();
+    if (nowMs - pending.windowOpenedAt < CI_PENDING_MAX_MS) {
+      const claimDeferred: NonNullable<SwarmPendingPush["claimDeferred"]> = {
+        conflict: claim.conflict,
+        firstDeferredAt: pending.claimDeferred?.firstDeferredAt ?? nowMs,
+        lastDeferredAt: nowMs,
+        attempts: (pending.claimDeferred?.attempts ?? 0) + 1,
+      };
+      const deferred: SwarmPendingPush = { ...pending, claimDeferred };
+      await savePendingPush(deferred);
+      const reason =
+        claim.conflict === "daily-cap"
+          ? "Daily cap reached by a concurrent push — settlement deferred " +
+            "(atomic claim at swarm settlement; settler retries until the cap clears " +
+            "or 24h from window open)"
+          : "Cooldown window claimed by a concurrent push — settlement deferred " +
+            "(atomic claim at swarm settlement; settler retries until the cooldown " +
+            "clears or 24h from window open)";
+      return {
+        accepted: false,
+        pending: true,
+        reason,
+        swarm: { quorum: verdict.quorum, windowExpiresAt: verdict.windowExpiresAt },
+        ...(ciStamp ? { ci: ciStamp } : {}),
+        claimDeferred: {
+          conflict: claim.conflict,
+          attempts: claimDeferred.attempts,
+        },
+      };
+    }
+    // Horizon passed with the conflict still live: settle as the
+    // recorded rejection this always was (the recount replays the
     // cap/cooldown rules from the record, as with webhook races).
     const reason =
       claim.conflict === "daily-cap"
         ? "Daily cap reached by a concurrent push (atomic claim at swarm settlement)"
         : "Cooldown window claimed by a concurrent push (atomic claim at swarm settlement)";
+    await deletePendingPush(grant.repoFullName, headSha);
     await recordRejectedPush(
       repoId,
       payload,
@@ -884,6 +941,7 @@ export async function resolvePendingPush(
     );
     return { accepted: false, reason, swarm: { quorum: verdict.quorum } };
   }
+  await deletePendingPush(grant.repoFullName, headSha);
 
   const counted = await afterCountedPush(grant, {
     reason: pending.verifyReason,
