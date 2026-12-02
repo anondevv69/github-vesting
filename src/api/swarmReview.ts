@@ -293,6 +293,10 @@ export async function handleGetPushReviews(req: Request, res: Response): Promise
           state: "open" as const,
           openedAt: pending.windowOpenedAt,
           expiresAt: pending.windowExpiresAt,
+          // Claim-conflict deferral (§39): the window has resolved
+          // but settlement is waiting out a transient cooldown /
+          // daily-cap race — the push is deferred, not rejected.
+          ...(pending.claimDeferred ? { claimDeferred: pending.claimDeferred } : {}),
         }
       : candidate?.countPath
         ? {

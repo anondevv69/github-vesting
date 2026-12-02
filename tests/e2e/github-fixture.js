@@ -63,6 +63,19 @@ const codeFiles = (prefix) =>
     changes: 5,
   }));
 
+// §39 settler-deferral fixtures: SMALL diffs (2 files × 5 lines =
+// 10 lines — above the 3-line minimum, below the 50-line cooldown
+// bypass), so two of them landing inside 30 minutes race the
+// cooldown at settlement exactly like pod-money-test's §33 pair.
+const smallFiles = (prefix) =>
+  Array.from({ length: 2 }, (_, i) => ({
+    filename: `src/feature/${prefix}${i + 1}.ts`,
+    status: "added",
+    additions: 5,
+    deletions: 0,
+    changes: 5,
+  }));
+
 const REPOS = {
   "testowner/testrepo": {
     42: {
@@ -149,6 +162,33 @@ const REPOS = {
       merge_commit_sha: "54".repeat(20),
       user: { login: "testauthor", type: "User" },
       files: codeFiles("cn"),
+    },
+    // §39 settler-deferral cases: small diffs (see smallFiles).
+    60: {
+      number: 60,
+      title: "feat: deferral case one",
+      merged_at: "2026-12-02T12:00:00Z",
+      merge_commit_sha: "60".repeat(20),
+      user: { login: "testauthor", type: "User" },
+      files: smallFiles("d1"),
+    },
+    61: {
+      number: 61,
+      title: "feat: deferral case two",
+      merged_at: "2026-12-02T12:01:00Z",
+      merge_commit_sha: "61".repeat(20),
+      user: { login: "testauthor", type: "User" },
+      files: smallFiles("d2"),
+    },
+    // §39 composition case: small diff + CI runs the suite seeds
+    // pending, then flips to success through /__test/check-runs.
+    64: {
+      number: 64,
+      title: "feat: deferral plus CI case",
+      merged_at: "2026-12-02T12:05:00Z",
+      merge_commit_sha: "64".repeat(20),
+      user: { login: "testauthor", type: "User" },
+      files: smallFiles("d4"),
     },
     // §36 reputation cases.
     55: {

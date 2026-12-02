@@ -391,6 +391,21 @@ export type SwarmPendingPush = {
   /** Connect Lite (§4.6): delivery provenance, carried into the
    *  settlement's log entry. Absent = App webhook. */
   via?: "app" | "lite" | "sweep";
+  /** Claim-conflict deferral (§39): set when settlement's atomic
+   *  claim lost a TRANSIENT race — a different push won the
+   *  cooldown window or the candidate date's last daily-cap slot —
+   *  and the record was KEPT for settler retry instead of being
+   *  terminally rejected (the §33 bug: the record used to be
+   *  deleted before the claim result was even read). The push
+   *  finalises when the conflict clears, or as a recorded
+   *  rejection once the deferral horizon (24h from window open —
+   *  the CI gate's horizon) passes. Absent = never deferred. */
+  claimDeferred?: {
+    conflict: "cooldown" | "daily-cap";
+    firstDeferredAt: number;
+    lastDeferredAt: number;
+    attempts: number;
+  };
   windowOpenedAt: number;
   windowExpiresAt: number;
   storedAt: string;
