@@ -43,6 +43,12 @@ import {
   readLaunchFeeRecipients,
   feeRecipientsEqual,
 } from "../lib/launchRecognition";
+import {
+  assessV3Baseline,
+  counterAtLockTime,
+  ensureV3BaselineSynced,
+  type BaselineSyncResult,
+} from "../lib/baselineSync";
 
 const ESCROW_ABI = parseAbi([
   "event Locked(bytes32 indexed repoId, address indexed recipient, address indexed token, uint256 amount, uint256 totalPushesRequired, uint256 releasesPerMilestone, uint256 tokensPerMilestone)",
@@ -312,6 +318,45 @@ export async function handleRegister(req: Request, res: Response): Promise<void>
     }
   }
   const isV3Lock = lockInfo.escrowVersion === 3 && Boolean(lockInfo.grantId);
+
+  // §41 confirm-time baseline verification: judge the baseline the
+  // lock ACTUALLY stamped (read from chain above) against the repo
+  // counter as it stood when the lock landed (reconstructed from
+  // the counted push log at the lock's block time). The prepare-
+  // time auto-sync should make "behind" unreachable; when it is
+  // ever observed it is recorded on the grant and returned loudly —
+  // never silently. "ahead" (a push counted between prepare and
+  // lock whose report landed first) is the safe direction and is
+  // reported as an informational note.
+  let baselineInfo:
+    | {
+        startPushCount: number;
+        counterAtLock: number;
+        verdict: "exact" | "ahead" | "behind";
+        note?: string;
+        warning?: string;
+      }
+    | undefined;
+  let baselineWarning: string | undefined;
+  if (isV3Lock && v3StartPushCount !== undefined && lockInfo.blockTimestampSec) {
+    try {
+      const counterAtLock = await counterAtLockTime(repoId, lockInfo.blockTimestampSec);
+      const assessment = assessV3Baseline(normalizedRepo, v3StartPushCount, counterAtLock);
+      baselineInfo = {
+        startPushCount: v3StartPushCount,
+        counterAtLock,
+        verdict: assessment.verdict,
+        ...(assessment.note ? { note: assessment.note } : {}),
+        ...(assessment.warning ? { warning: assessment.warning } : {}),
+      };
+      if (assessment.warning) {
+        baselineWarning = assessment.warning;
+        console.error(`[register] ${assessment.warning}`);
+      }
+    } catch (err) {
+      console.warn("[register] baseline assessment failed (ignored):", err);
+    }
+  }
 
   // Launch-gate checks (Codex rounds 1–3). A stamp asserts "verified
   // FIRST, then locked/launched, with the PREPARED launch input".
@@ -650,6 +695,9 @@ export async function handleRegister(req: Request, res: Response): Promise<void>
           grantId: lockInfo.grantId!,
           startPushCount: v3StartPushCount ?? 0,
           escrowVersion: 3 as const,
+          // §41: present only when the stamped baseline came in
+          // behind the counter at lock time (see baselineInfo).
+          ...(baselineWarning ? { baselineWarning } : {}),
         }
       : lockInfo.escrowVersion
         ? { escrowVersion: lockInfo.escrowVersion }
@@ -721,6 +769,22 @@ export async function handleRegister(req: Request, res: Response): Promise<void>
   const [owner, repoName] = splitRepo(normalizedRepo, platform);
   const lockPath = `/lock/${owner}/${repoName}`;
 
+  // §41 registration re-check: whatever the assessment found, the
+  // escrow's knownPushCount must equal the CURRENT backend counter
+  // before the NEXT lock on this repo is prepared or signed. This
+  // grant's own stamp is already fixed on-chain (a heal can never
+  // rewrite it — and must not), so the sync here protects future
+  // locks only. Awaited so the registration response can report it;
+  // never throws.
+  let baselineSync: BaselineSyncResult | undefined;
+  if (isV3Lock) {
+    baselineSync = await ensureV3BaselineSynced({
+      chain: chainKey,
+      repoFullName: normalizedRepo,
+      platform,
+    });
+  }
+
   res.json({
     ok: true,
     repoId,
@@ -728,6 +792,8 @@ export async function handleRegister(req: Request, res: Response): Promise<void>
     grant,
     lockPath,
     lockUrl: `${env.FRONTEND_URL}${lockPath}`,
+    ...(baselineInfo ? { baseline: baselineInfo } : {}),
+    ...(baselineSync?.applied ? { baselineSync } : {}),
     ...(launchOrderingNote
       ? { launchVerification: { stamped: false, code: launchOrderingCode, note: launchOrderingNote } }
       : {}),

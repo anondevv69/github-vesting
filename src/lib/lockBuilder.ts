@@ -24,6 +24,7 @@ import {
   type VestingChainKey,
 } from "./chains";
 import { detectStreamingToken } from "./detectLockMode";
+import { ensureV3BaselineSynced, type BaselineSyncResult } from "./baselineSync";
 
 const ESCROW_ABI = parseAbi([
   "function lock(bytes32 repoId, address token, uint256 amount, uint256 totalPushes, uint256 pushesPerMile) external",
@@ -71,6 +72,12 @@ export type PrepareLockResult = {
    *  confirm-lock resolves the real grantId from the Locked event.
    *  V3 escrows only. */
   expectedGrantId?: string;
+  /** §41 baseline auto-sync: present when the prepared lock targets
+   *  a V3 escrow — the escrow's knownPushCount was guaranteed caught
+   *  up with the backend repo counter BEFORE these transactions are
+   *  signed, so the lock stamps a correct startPushCount. See
+   *  src/lib/baselineSync.ts. */
+  baselineSync?: BaselineSyncResult;
   tokenSymbol: string;
   tokenDecimals: number;
   amountWei: string;
@@ -171,7 +178,19 @@ export async function prepareLockTransactions(params: PrepareLockParams): Promis
   // Multi-lock: escrow version + advisory expected grantId (V3).
   const escrowVersion = escrowVersionOf(chainKey, escrow);
   let expectedGrantId: string | undefined;
+  let baselineSync: BaselineSyncResult | undefined;
   if (escrowVersion === 3) {
+    // §41 baseline auto-sync: the lock these transactions build will
+    // stamp its startPushCount from the escrow's knownPushCount at
+    // execution time. Guarantee that counter has caught up with the
+    // backend's repo counter NOW — before anything is signed — so
+    // no V3 lock can ever stamp a stale baseline (§33/§34/§37.6).
+    // Never throws; a failed sync rides along as its `reason` and
+    // the confirm-time assessment in register.ts is the backstop.
+    baselineSync = await ensureV3BaselineSynced({
+      chain: chainKey,
+      repoFullName: params.repoFullName,
+    });
     try {
       const nonce = await client.readContract({
         address: escrow,
@@ -197,6 +216,7 @@ export async function prepareLockTransactions(params: PrepareLockParams): Promis
     chain: chainKey,
     escrowVersion,
     ...(expectedGrantId ? { expectedGrantId } : {}),
+    ...(baselineSync ? { baselineSync } : {}),
     tokenSymbol: symbol,
     tokenDecimals: decimals,
     amountWei: amountWei.toString(),

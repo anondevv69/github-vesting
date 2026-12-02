@@ -231,6 +231,14 @@ export type GrantRecord = {
    *  lock time (GitEscrowV3 knownPushCount). This grant vests only
    *  on pushes counted after it. V3 grants only. */
   startPushCount?: number;
+  /** §41 baseline verification: set at registration ONLY when the
+   *  stamped startPushCount came in BELOW the repo's counted total
+   *  at lock time — the over-vesting signature of the stale-baseline
+   *  bug (§33/§34/§37.6). The prepare-time auto-sync
+   *  (src/lib/baselineSync.ts) should make this unreachable; when it
+   *  ever appears it is surfaced loudly (registration + confirm
+   *  responses, status surfaces), never silently. V3 grants only. */
+  baselineWarning?: string;
   /** Multi-lock: escrow generation this grant was created under,
    *  derived from escrowAddress identity at registration
    *  (see escrowVersionOf in src/lib/chains.ts). */
