@@ -1033,3 +1033,224 @@ Two suite-design findings worth recording, both cases of the platform being righ
 - **`register.ts` installation requirement (extra finding, fixed for lite only).** `handleRegister` hard-required a resolvable installation even for token-gated registrations; the lite branch now skips installation resolution (`installationId: 0`) when the validated token is lite. App-path registration is untouched.
 - **Connect auth (implementation detail, §9.3 pattern).** Connect/rotate/disconnect accept a linked-wallet signature in addition to the OAuth session, because the MCP transport carries no session cookie; the signature message binds repo + login (+ connection id for verify), and the signer must be the owner's linked wallet — the same identity proof, no new trust.
 - No deviation from the seven adopted decisions. Holder veto remains unbuilt (Gregory's to revive explicitly); the §33 settler claim-conflict deletion bug remains open on Gregory's decision — Connect Lite's sweep applies deferral to its own dispatches, but the App-path settlement race is unchanged.
+
+---
+
+## §39 — Settler claim-conflict deferral (App path) + wizard releases picker (2026-12-02)
+
+Gregory, 2026-12-02 01:15 ET ("Knock them all out"), adopted the
+deferrable fix for the §33 settler race — the decision left open in
+§33/§38.5 — and ordered the releases-mode picker for the website
+wizard in the same pass. Both are built, deployed, and verified
+below. No wallets signed, no external sends, no pushes manufactured
+on any real repo.
+
+### 39.1 The bug being closed
+
+In `resolvePendingPush` (src/github/processPush.ts), settlement of a
+swarm-window push deleted its pending record BEFORE branching on
+the atomic claim result. When the claim lost a transient race — the
+Lua claim returns -3 (cooldown window taken by a concurrent counted
+push) or -2 (the day's daily-cap slot taken) — the push fell into
+the terminal-rejection branch and was recorded as rejected, even
+though it had passed the verifier and the swarm. §33's evidence:
+pod-money-test push abbbde6e (2026-11-27) was terminally rejected
+with "Cooldown window claimed by a concurrent push (atomic claim at
+swarm settlement)" and counted only after a manual webhook
+redelivery. The claim records NOTHING on -2/-3 (the SHA stays
+unclaimed), so a retry is safe by construction; the Connect Lite
+sweep (§38) already deferred its own dispatches on exactly these
+conflicts. The App/webhook settlement path now has the same
+semantics.
+
+### 39.2 Design as built
+
+- **State machine.** A pending push whose window resolves (quorum
+  met, FAIL veto, or verifier-fallback at expiry) reaches the claim
+  as before. On a duplicate (-1) nothing changes: the record is
+  deleted and the settlement returns "already counted". On a
+  transient conflict (-3 cooldown / -2 daily-cap) with the window
+  younger than the horizon, the record is KEPT: it is re-saved with
+  a `claimDeferred` stamp — `{conflict: "cooldown" | "daily-cap",
+  firstDeferredAt, lastDeferredAt, attempts}` — no push-log entry
+  is written, no ship report is resolved, and the settlement
+  returns `{pending: true, claimDeferred}`. The settler's ordinary
+  passes (which resolve pendings in event-time order since §38)
+  retry it; the push keeps its resolved swarm outcome throughout —
+  only the claim is re-attempted, so no review state is ever
+  re-opened. When the claim succeeds the push counts exactly once,
+  through its original countPath.
+- **Horizon.** Deferral is bounded by the same 24h horizon and the
+  same anchor (window open) as the §36 CI gate
+  (`CI_PENDING_MAX_MS`). A conflict that outlives it settles as a
+  recorded rejection carrying the EXACT pre-§39 reason text
+  ("…(atomic claim at swarm settlement)"), once, with the pending
+  record deleted — never deferred forever, never silently dropped.
+- **Composition with CI deferral.** The CI gate runs before the
+  claim inside the same settlement pass, so the two deferrals
+  compose on one record: a push parked on pending CI keeps its
+  `ciChecked` state untouched by a later claim deferral, and a
+  claim-deferred push whose CI was still pending re-runs the CI
+  evaluation on its next pass (pending → defer again; fail →
+  recorded CI rejection; pass → claim). The acceptance suite's
+  leg C exercises exactly this sequence on a single push.
+- **Double-count safety.** The atomic claim remains the only
+  counting authority. A deferral writes no log entry and claims
+  nothing; a webhook redelivery of a deferred SHA finds the
+  existing pending record (the webhook path already keys pendings
+  by SHA) and the settler owns it. The lite sweep's claim-conflict
+  skip rule keys on rejection entries stamped by the sweep itself;
+  a deferred settlement produces no such entry, so the sweep
+  leaves the candidate to its pending record.
+- **Scope boundary (deliberate).** The INLINE settlement path
+  (grants without swarm config, settled inside the webhook
+  request) keeps its pre-§39 behaviour: its claim conflict is
+  still an immediate recorded rejection. That path has no pending
+  record and no settler to retry it, and the concurrency suite's
+  baseline pins the inline "(atomic claim)" rejection verbatim.
+  The §33 bug lived exclusively in the windowed path — every
+  production grant is swarm-mandatory since §24 — so the fix is
+  scoped to where the bug is.
+- **Observability.** `GET /api/agent/push-reviews` now surfaces
+  the `claimDeferred` stamp on an open window, so a deferred push
+  reads as state "open" with the conflict named, distinct from a
+  rejection. agent.md gained a short paragraph stating the
+  semantics for agent callers (served byte-identical on both
+  hosts, 35,120 bytes).
+
+Files: src/github/processPush.ts (resolvePendingPush restructured;
+PushProcessResult gains claimDeferred), src/lib/swarmReview.ts
+(SwarmPendingPush.claimDeferred), src/api/swarmReview.ts
+(push-reviews surfacing), docs/agent.md.
+
+### 39.3 Acceptance — the §33 scenario as a suite
+
+New suite `tests/e2e/run-settler-defer.sh` (**27 checks, 0
+failures**), same local stack as the swarm-window suite (20s
+windows, 500ms settler, grant of 1,000 PTK over 10 pushes):
+
+- **Leg A (the §33 pair).** Two small pushes (10 changed lines —
+  above the verifier minimum, below the 50-line cooldown bypass)
+  delivered ~2s apart both open windows. The first counts at
+  expiry via verifier-fallback (100 PTK released). The second's
+  claim hits the fresh cooldown: count stays 1, the push has ZERO
+  push-log entries, its window is still open carrying
+  claimDeferred{conflict:"cooldown"}, and nothing extra releases.
+  After the counted tail is aged past the cooldown
+  (adjust-log-ts), the deferred push counts ON THE SETTLER'S OWN
+  RETRY — no webhook redelivery — exactly one counted log entry,
+  200 PTK total, count 2.
+- **Leg B (horizon).** A pending record seeded with a window
+  opened 25h ago and an existing deferral stamp settles as the
+  recorded rejection with the exact §33 reason text, exactly
+  once; the record is gone afterwards; the count does not move.
+- **Leg C (composition).** A third push parks on pending CI
+  (ciStatus "pending", no claim attempted), its CI then passes
+  while a live cooldown stands restored, and the SAME push
+  claim-defers (stamp present, no log entry, count unmoved);
+  once the cooldown clears it counts with its counted entry
+  carrying ciStatus "pass" — both deferrals resolved on one
+  record, in order.
+
+Fixture support added: PRs #60/#61/#64 in the fixture GitHub
+(smallFiles diffs), send-webhook cases swarm60/61/64,
+tests/e2e/adjust-log-ts.ts (ages counted log entries so a 30-min
+cooldown can clear inside a suite), tests/e2e/seed-settler-defer.ts
+(the 25h horizon record).
+
+### 39.4 Regression battery
+
+Every baseline holds on the shipped tree. (Two environment faults
+were found and repaired on the way — neither in the code: a
+0-byte /tmp/e2e_github_app_key.pem, truncated while /tmp was at
+100% earlier in the day, silently broke every GitHub-App JWT in
+the fixture stack and failed the verify/prepare suites on the
+PRISTINE tree identically; and the attestation suite's MCP leg
+needs mcp/node_modules installed. With both repaired, the full
+battery is green; typecheck shows exactly the 5 pre-existing src
+errors, none in touched files.)
+
+| suite | result |
+|---|---|
+| settler-defer (new) | 27/27 |
+| swarm-window | 59/59 |
+| swarm | 37/37 |
+| ci-gate | 27/27 |
+| releases | 30/30 |
+| reputation | 39/39 |
+| multigrant | 45/45 |
+| stitched e2e | PASS (0 failures) |
+| recount | 24/24 |
+| launch-gate | 87/87 |
+| fee-lock | 118/118 |
+| onboard | 21/21 |
+| cutover | 27/27 |
+| rewards | 28/28 |
+| attestation | 21 checks, 0 failures |
+| launch-exclusions | 14/14 |
+| concurrency | 11/11 |
+| mcp-remote | ALL PASS |
+| pr-credit | rc 0 |
+| lite-connect | 31/31 |
+| lite-bell | 16/16 |
+| lite-sweep | 7/7 |
+
+### 39.5 Wizard releases picker
+
+- **Launch wizard** (frontend/src/pages/LaunchWizardPage.tsx):
+  the Configure step gains a "What counts toward unlocking"
+  choice — Pushes ("Every verified push to the production branch
+  counts") vs Releases ("Only published releases count. Ordinary
+  branch pushes are ignored") — with the fixed note that a release
+  is a version tag such as v1.2.0 placed on the production branch
+  and that the choice is fixed when the lock is created and
+  existing grants never change. Labels adapt to the mode
+  ("Verified releases required", "Release every N releases", the
+  schedule preview noun). The choice is sent in the prepare-launch
+  body (`countMode`), stored from the prepare response, forwarded
+  in the register body, changing it invalidates a stale prepare,
+  and the Prepare review step renders it verbatim —
+  `countMode: "releases"` — with the plain-language line and a
+  mode-aware Lock line. The completion step's counting label
+  adapts too. Default stays pushes.
+- **Standalone lock flow**: CreatePage.tsx (the routed /create
+  page) gains the identical picker, wording, adaptive labels,
+  review line, and `countMode` in its /api/vesting/register body;
+  saved in-progress forms without the field default to pushes.
+  VestingSetupPage.tsx (unrouted, carries the §38 lite panel)
+  received the same change for parity.
+- **Live verification**: the production bundle
+  (assets/index-B5NqeaUd.js, fetched from www.proofofdev.xyz after
+  the Vercel deploy) contains the picker strings — "What counts
+  toward unlocking" ×2, "Only published releases count" ×2,
+  "Verified releases required" ×2, `countMode: "` ×2 (the two
+  routed pages; VestingSetupPage is unrouted and not bundled).
+
+### 39.6 Deploys + live controls
+
+- Production branch ship/pr-credit-and-rewards fc1ce938 →
+  **cc739fea**; Railway deployment **ffbb72c6-a618-4b22-994d-e4b6ad85ee19**
+  SUCCESS (commitHash cc739fea). Review mirror codex-review-round2
+  9160d681 → d6f3c5c8 (same tree change). Site main 20bd6d04 →
+  **cdb1e262**. Remote trees verified file-by-file after each push.
+- /health ok with the swarm policy intact
+  {mandatory: true, windowHours: 6, quorum: 2} and Connect Lite
+  enabled; agent.md served at the new 35,120 bytes on the API host
+  and byte-identical on www (the §39 paragraph is the new-code
+  proof).
+- Prepare-lock positive control with Gregory's verified pair
+  (anondevv69/github-vesting + his linked wallet), build-only:
+  ok, escrowVersion 3, countMode "pushes" by default; a second
+  prepare with countMode "releases" returns ok with the mode
+  echoed. Nothing signed, nothing locked.
+- Production behaviour of the deferral itself is evidenced by the
+  fixture suite (§39.3) plus the §33 historical record, per the
+  standing rule against manufacturing pushes on real repos.
+
+### 39.7 Not in this build
+
+Holder veto remains unbuilt (Gregory's to revive; §38.5 note
+stands). The inline (non-windowed) settlement path's conflict
+semantics are unchanged by design (§39.2). The settler's
+event-time ordering from §38 needed no change — deferral rides
+on it.
