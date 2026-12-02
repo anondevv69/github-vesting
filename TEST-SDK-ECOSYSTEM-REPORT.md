@@ -1518,3 +1518,47 @@ No independent reviewer is enrolled yet (the §37 leg-0 boundary is unchanged), 
 ### 40.6 Deviations
 
 None from the adopted design or the seven decisions. The one departure from the run's own first attempt is §40.1: the resume proceeded on a **fresh** connection instead of the stopped run's saved state, because that state no longer existed anywhere — recovered through the platform's designed disconnect/start endpoints under Gregory's explicit approval, with both connection ids recorded.
+
+## §42 — ABOUT + LAUNCHES: the public story and the evidence-based directory (2026-12-02)
+
+Gregory, in his own words: "we should have an about or something to show how tokens are deployed and what they are for, like funding projects and ensuring your backing your original concept with more pushes etc. we should have a tab for launches to show the tokens the Marketcap, and the github associated to the project with the X if there is one for the dev etc." Adopted as proposed and built the same day.
+
+### 42.1 What shipped
+
+- **`/about`** (new page, nav-linked): the thesis in plain language (with Claude anyone is one prompt away from building something and deploying a token; here the prompt is the start, the supply locks at launch and unlocks only as the builder keeps shipping, so the token funds the project it names and holding it means backing the original concept with more work); the six deployment steps (verify first; launch through the Bankr SDK with time vesting explicitly zero; supply auto-locks in the same flow; counted pushes or counted releases release it milestone by milestone; the creator-slice fee split 25% platform rewards treasury / 75% launcher with the launcher share auto-locked into the fee-lock vault; the swarm gate and the 10,000 POD per counted merge / 1,000 POD per reviewer schedule funded by the recycled slice); the guarantees as features (a lock can NEVER be cancelled by its recipient; releases only on verified pushes; Connect Lite for public repos, locks only, never the launch gate); and POD as the worked example (Base, paired with ANTc, its own creator fees 50/50 launcher wallet / treasury, two grants against anondevv69/github-vesting). No holder-dividend framing anywhere; no numbers on the page beyond the live facts.
+- **`/launches`** (new page, nav-linked): the directory described in §42.2–42.3, one card per launch with token name and symbol, the contract address linked to Basescan, market cap read from DexScreener by the visitor's browser at page-read time (a plain dash when DexScreener has no pair, never a stored or invented figure), the GitHub repo linked plus its lock page, the dev with their X when their GitHub profile lists one, the creator fee split read back from the chain, and lock progress (aggregate milestones across the repo's active grants, with every grant's own counted/total line beneath).
+- Nav gains **Launches** (after Explore) and **About** (before Help); both routes added to the SPA router. The pages reuse the existing components and CSS language (vesting-page, vesting-card, launch-steps, launch-guarantees, launch-pod facts, lock progress bars); one small CSS block was appended for the directory cards.
+
+### 42.2 Why a new endpoint: the existing reads cannot carry a directory
+
+- `GET /api/vesting/explore` lists LOCKS, including every smoke repo, dedupes to one grant per repo (it hides Gregory's V2 grant behind the V3), and carries no token metadata.
+- `GET /api/launch/projects` lists only grants stamped `launchVerified` — and returns **zero** today: POD's production lock was a lock of purchased tokens and carries no stamp (§25), so a directory built on it would show nothing at all.
+- Neither carries a token name, a symbol, or a dev X handle.
+
+### 42.3 `GET /api/launch/directory` — inclusion by evidence, never by curation
+
+New read-only endpoint (`src/api/launchDirectory.ts`, route registered beside the other launch routes). A token earns an entry from evidence, in two parts: **(1)** the platform holds at least one non-cancelled grant for the token against a repo; **(2)** the token resolves to a real pool on the Bankr v4 factory for its chain with a non-empty creator fee bucket — the same launch-use read launch recognition relies on (`readLaunchFeeRecipients`: factory `poolOf` → creator bucket → beneficiaries). A token failing (2) is withheld whatever grants reference it, which is exactly what keeps the test tokens out with no name list anywhere in the code. Per entry: token name / symbol / decimals read from the contract at request time; grants grouped per repo with progress from the platform's own `buildGrantEntries` (grant-relative counts, §33 semantics) and an aggregate over the repo's ACTIVE grants; the creator fee recipients as read from the ledger; the repo's live counted total. Market data is deliberately NOT served: the page reads DexScreener itself, so the figure a visitor sees is never stored or stale. The assembled payload is cached 60 seconds; GitHub profile lookups are cached one hour per owner.
+
+**The dev's X** is the repo owner's GitHub profile `twitter_username` (GitHub API), rendered only when present. Live finding, stated plainly because the commissioning brief assumed otherwise: **anondevv69's GitHub profile lists no X handle at all** — REST `twitter_username` is null, GraphQL `socialAccounts` is empty, and the profile page carries no X link. The endpoint therefore returns `devX: null` for POD and the card omits the element, per the standing never-guess-a-handle rule. The mechanism is live and will surface the handle for any dev whose profile lists one (and for Gregory's own entry the day his profile does).
+
+### 42.4 Regression spot checks (backend change)
+
+- Typecheck: exactly the **5 pre-existing `src/` errors** before and after (agentLock TS2352, githubApp TS2339 ×2, detectLockMode TS2352, walletTokens TS2352); the new file adds none.
+- `run-launch-gate.sh`: **87 PASS / 0 FAIL** (baseline 87).
+- `run-onboard.sh`: **21 PASS / 0 FAIL** (baseline 21).
+- Frontend: `vite build` clean; the built bundle contains both new routes, the directory fetch, and the DexScreener read.
+
+### 42.5 Deploys
+
+- Production `ship/pr-credit-and-rewards` `4dc6f1fd` → **`f28714b2`** (new `src/api/launchDirectory.ts` + one import and one route line in `src/index.ts`); review mirror → **`697a608e`**, then this section on top. Railway auto-deployed; the endpoint answered live within the same work session.
+- Site `main` `cdb1e262` → **`e832cdd4`** (AboutPage.tsx, LaunchesPage.tsx, main.tsx routes, VestingNav links, vesting.css append). Vercel deployed bundle **`index-BxxNiL6p.js`**.
+
+### 42.6 Live verification (2026-12-02, after deploy)
+
+- `GET https://www.proofofdev.xyz/about` → **200**; `/launches` → **200**; the live bundle contains "About Proof of Dev", the no-cancel copy, the `/api/launch/directory` fetch, the DexScreener read, the founding-entry line, and both nav labels.
+- `GET /api/launch/directory` → **count 1**: POD only. Name "Proof of Dev", symbol POD, decimals 18, all read from the contract; fee recipients read back from the ledger at exactly **5000 bps 0x374d…13b4 / 5000 bps treasury 0x9F10…5291** (the §22 launch split).
+- Progress cross-check against the live lock read for anondevv69/github-vesting in the same session: directory V2 grant **6/100**, V3 grant **3/50**, aggregate **9 of 150 milestones**, repoPushCount **6** — identical to `GET /api/vesting/lock/anondevv69/github-vesting` (V2 verifiedPushCount 6; V3 grant-relative 3 on its baseline of 3; repo counter 6).
+- Market cap: the page renders whatever DexScreener returns at read time; the same-moment direct read at verification returned **marketCap $65,099** (fdv $65,099, liquidity $64,495.31, the POD/ANTc pair `0x5c92e245…` — the corrected POD's own pool). The figure moves with the market by design; nothing is stored.
+- Absence checks (grep, case-insensitive): the retired POD `0x79DDaaB6…` and the interim POD `0xEc1FAF29…` appear **nowhere** in the live bundle and nowhere in the directory payload; the V3S test token `0xF79f02d9…` likewise appears in neither.
+- Withheld as not-launches, by the factory evidence rule and not by name: the V3S grant groups on pod-test, pod-money-test, and pod-lite-test, and the VDEMO grant groups on pod-live-test, pod-stealth-test, and pod-agent-test. Nothing else in the grant store was ambiguous. One honesty note carried in the payload itself: POD's entry reads `launchVerified: false`, because its lock was registered without the launch-gate stamp (§25); its launch evidence is the factory read, which is what the directory keys on.
+- No wallets touched, no external sends, no pushes to real repos. Environment note: the sandbox `/tmp` tmpfs (512 MB) filled during dependency installs; the work moved to `~/workspace/.scratch-pod42` on the overlay disk and the typecheck baseline was re-established there after a clean reinstall (the first install had truncated TypeScript's own lib files under ENOSPC).
