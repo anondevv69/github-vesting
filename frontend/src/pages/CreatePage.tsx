@@ -179,6 +179,9 @@ type FormState = {
   lockAmount: string;
   totalPushes: number;
   pushesPerMilestone: number;
+  /** What counts toward unlocking (§36): verified pushes, or
+   *  semver release tags. Fixed when the lock is created. */
+  countMode: "pushes" | "releases";
   chain: VestingChainKey;
 };
 
@@ -217,7 +220,7 @@ export function CreatePage() {
   const [wallet, setWallet] = useState<Address | null>(null);
   const [form, setForm] = useState<FormState>(() => {
     if (savedWizard?.form) {
-      return { ...savedWizard.form, chain: chainKey };
+      return { countMode: "pushes", ...savedWizard.form, chain: chainKey };
     }
     return {
       platform: "github",
@@ -229,6 +232,7 @@ export function CreatePage() {
       lockAmount: "",
       totalPushes: 10,
       pushesPerMilestone: 10,
+      countMode: "pushes",
       chain: chainKey,
     };
   });
@@ -962,6 +966,7 @@ export function CreatePage() {
           tokensPerMilestone,
           onChainTxHash: txHash,
           installationId: installationId ?? 0,
+          countMode: form.countMode,
           streaming: isBankrToken,
         }),
       });
@@ -991,10 +996,11 @@ export function CreatePage() {
     ? String(Math.floor((parseFloat(form.lockAmount) / milestonesCount) * 10 ** form.tokenDecimals))
     : "0";
 
+  const countUnit = form.countMode === "releases" ? "releases" : "pushes";
   const schedulePreview = form.lockAmount && form.tokenSymbol
     ? scheduleMode === "single"
-      ? `After ${form.totalPushes} verified pushes on main, ${form.lockAmount} ${form.tokenSymbol} release in one payout.`
-      : `Every ${form.pushesPerMilestone} verified pushes, ${tokensPerMilestoneDisplay} ${form.tokenSymbol} releases (${milestonesCount} payouts).`
+      ? `After ${form.totalPushes} verified ${countUnit}, ${form.lockAmount} ${form.tokenSymbol} release in one payout.`
+      : `Every ${form.pushesPerMilestone} verified ${countUnit}, ${tokensPerMilestoneDisplay} ${form.tokenSymbol} releases (${milestonesCount} payouts).`
     : "";
 
   async function handleLockTokensFlow() {
@@ -1192,8 +1198,39 @@ export function CreatePage() {
             </button>
           </div>
 
+          <div>
+            <p className="muted" style={{ marginBottom: "0.5rem" }}>
+              <strong>What counts toward unlocking</strong>
+            </p>
+            <div className="mode-cards">
+              <button
+                type="button"
+                className={`mode-card${form.countMode === "pushes" ? " active" : ""}`}
+                onClick={() => setForm((f) => ({ ...f, countMode: "pushes" }))}
+              >
+                <strong>Pushes</strong>
+                <span className="muted">Every verified push to the production branch counts</span>
+              </button>
+              <button
+                type="button"
+                className={`mode-card${form.countMode === "releases" ? " active" : ""}`}
+                onClick={() => setForm((f) => ({ ...f, countMode: "releases" }))}
+              >
+                <strong>Releases</strong>
+                <span className="muted">
+                  Only published releases count. Ordinary branch pushes are ignored
+                </span>
+              </button>
+            </div>
+            <p className="field-hint">
+              A release is a version tag such as <code>v1.2.0</code> placed on the production
+              branch when a version ships. The choice is fixed when the lock is created, and
+              existing grants never change.
+            </p>
+          </div>
+
           <label>
-            Verified pushes required
+            {form.countMode === "releases" ? "Verified releases required" : "Verified pushes required"}
             <input
               type="number"
               min="1"
@@ -1211,7 +1248,7 @@ export function CreatePage() {
 
           {scheduleMode === "recurring" && (
             <label>
-              Release every N pushes
+              Release every N {countUnit}
               <input
                 type="number"
                 min="1"
@@ -1252,6 +1289,12 @@ export function CreatePage() {
             <p><strong>Repo:</strong> {form.repoFullName}</p>
             <p><strong>Token:</strong> {form.tokenSymbol} ({form.tokenAddress.slice(0, 10)}…)</p>
             <p><strong>Amount:</strong> {form.lockAmount} {form.tokenSymbol}</p>
+            <p>
+              <strong>Counting mode:</strong> <code>countMode: "{form.countMode}"</code> —{" "}
+              {form.countMode === "releases"
+                ? "only published releases count: a version tag such as v1.2.0 on the production branch. Ordinary branch pushes are ignored"
+                : "every verified push to the production branch counts"}
+            </p>
             <p><strong>Schedule:</strong> {schedulePreview}</p>
           </div>
 

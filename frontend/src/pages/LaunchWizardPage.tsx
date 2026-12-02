@@ -101,6 +101,8 @@ type PreparedLaunch = {
   };
   feeLockVault: string | null;
   feePushesPerTranche: number | null;
+  /** Counting mode the server recorded at prepare (§36/§39). */
+  countMode: "pushes" | "releases";
 };
 
 type WizardState = {
@@ -116,6 +118,9 @@ type WizardState = {
   lockAmount: string;
   totalPushes: number;
   pushesPerMilestone: number;
+  /** What counts toward unlocking (§36): verified pushes, or
+   *  semver release tags. Chosen at Configure, fixed at lock time. */
+  countMode: "pushes" | "releases";
   prepared: PreparedLaunch | null;
   launchedToken: string | null;
   launchTxHash: string | null;
@@ -139,6 +144,7 @@ const INITIAL: WizardState = {
   lockAmount: "",
   totalPushes: 20,
   pushesPerMilestone: 5,
+  countMode: "pushes",
   prepared: null,
   launchedToken: null,
   launchTxHash: null,
@@ -527,6 +533,7 @@ export function LaunchWizardPage() {
             verificationToken: state.verificationToken,
             feeLockVault: vaultAddr,
             ...(ppt ? { feePushesPerTranche: Number(ppt) } : {}),
+            countMode: state.countMode,
             launch: { name: state.name.trim(), symbol: state.symbol.trim().toUpperCase() },
           }),
           ...API_FETCH,
@@ -539,6 +546,7 @@ export function LaunchWizardPage() {
         launchInput?: PreparedLaunch["launchInput"];
         feeLockVault?: string | null;
         feePushesPerTranche?: number;
+        countMode?: string;
       };
       if (!d.ok && d.code === "LAUNCH_FEE_GRANT_NOT_REGISTERED") {
         setTxStatus("Onboarding: registering the fee grant against your vault…");
@@ -558,6 +566,7 @@ export function LaunchWizardPage() {
           launchInput: d.launchInput,
           feeLockVault: d.feeLockVault ?? (state.feeLockVault.trim() || null),
           feePushesPerTranche: d.feePushesPerTranche ?? (ppt ? Number(ppt) : null),
+          countMode: d.countMode === "releases" ? "releases" : "pushes",
         },
         step: 5,
       });
@@ -778,6 +787,7 @@ export function LaunchWizardPage() {
           tokensPerMilestone,
           onChainTxHash: state.lockTxHash,
           installationId: state.installationId ?? 0,
+          countMode: state.prepared?.countMode ?? state.countMode,
           streaming,
           launchVerificationToken: token,
           ...(state.prepared?.feeLockVault ? { feeLockVault: state.prepared.feeLockVault } : {}),
@@ -1000,7 +1010,7 @@ export function LaunchWizardPage() {
               />
             </label>
             <label>
-              Verified pushes required
+              {state.countMode === "releases" ? "Verified releases required" : "Verified pushes required"}
               <input
                 type="number"
                 min="1"
@@ -1009,7 +1019,7 @@ export function LaunchWizardPage() {
               />
             </label>
             <label>
-              Release every N pushes
+              Release every N {state.countMode === "releases" ? "releases" : "pushes"}
               <input
                 type="number"
                 min="1"
@@ -1018,10 +1028,40 @@ export function LaunchWizardPage() {
               />
             </label>
           </div>
+          <div>
+            <p className="muted" style={{ marginBottom: "0.5rem" }}>
+              <strong>What counts toward unlocking</strong>
+            </p>
+            <div className="mode-cards">
+              <button
+                type="button"
+                className={`mode-card${state.countMode === "pushes" ? " active" : ""}`}
+                onClick={() => patch({ countMode: "pushes", prepared: null })}
+              >
+                <strong>Pushes</strong>
+                <span className="muted">Every verified push to the production branch counts</span>
+              </button>
+              <button
+                type="button"
+                className={`mode-card${state.countMode === "releases" ? " active" : ""}`}
+                onClick={() => patch({ countMode: "releases", prepared: null })}
+              >
+                <strong>Releases</strong>
+                <span className="muted">
+                  Only published releases count. Ordinary branch pushes are ignored
+                </span>
+              </button>
+            </div>
+            <p className="field-hint">
+              A release is a version tag such as <code>v1.2.0</code> placed on the production
+              branch when a version ships. The choice is fixed when the lock is created, and
+              existing grants never change.
+            </p>
+          </div>
           {milestonesCount > 0 && state.lockAmount && (
             <p className="schedule-preview">
               {milestonesCount} milestone{milestonesCount === 1 ? "" : "s"}: every{" "}
-              {state.pushesPerMilestone} verified pushes release{" "}
+              {state.pushesPerMilestone} verified {state.countMode === "releases" ? "releases" : "pushes"} release{" "}
               {(parseFloat(state.lockAmount) / milestonesCount).toLocaleString()} {state.symbol || "tokens"}.
             </p>
           )}
@@ -1134,7 +1174,13 @@ export function LaunchWizardPage() {
               ))}
             </ul>
             <p><strong>Bankr time-vesting:</strong> OFF — explicitly {state.prepared.launchInput.vesting?.bps ?? 0} bps</p>
-            <p><strong>Lock:</strong> {state.lockAmount} {state.symbol} into GitEscrowV2 <code>{ESCROW_V2}</code>, releasing every {state.pushesPerMilestone} of {state.totalPushes} verified pushes</p>
+            <p>
+              <strong>Counting mode:</strong> <code>countMode: "{state.prepared.countMode ?? state.countMode}"</code> —{" "}
+              {(state.prepared.countMode ?? state.countMode) === "releases"
+                ? "only published releases count: a version tag such as v1.2.0 on the production branch. Ordinary branch pushes are ignored"
+                : "every verified push to the production branch counts"}
+            </p>
+            <p><strong>Lock:</strong> {state.lockAmount} {state.symbol} into GitEscrowV2 <code>{ESCROW_V2}</code>, releasing every {state.pushesPerMilestone} of {state.totalPushes} verified {(state.prepared.countMode ?? state.countMode) === "releases" ? "releases" : "pushes"}</p>
           </div>
 
           {!state.launchedToken && (
@@ -1216,9 +1262,9 @@ export function LaunchWizardPage() {
                   {grantStatus.totalLocked ? formatTokens(grantStatus.totalLocked) : state.lockAmount} {state.symbol}
                 </p>
                 <p>
-                  <strong>Pushes counted:</strong> {grantStatus.verifiedPushCount ?? 0} /{" "}
+                  <strong>{state.countMode === "releases" ? "Releases" : "Pushes"} counted:</strong> {grantStatus.verifiedPushCount ?? 0} /{" "}
                   {grantStatus.totalPushesRequired ?? state.totalPushes} — next release at{" "}
-                  {state.pushesPerMilestone} counted pushes
+                  {state.pushesPerMilestone} counted {state.countMode === "releases" ? "releases" : "pushes"}
                 </p>
               </>
             ) : (

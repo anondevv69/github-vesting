@@ -155,6 +155,9 @@ type FormState = {
   lockAmount: string;
   totalPushes: number;
   pushesPerMilestone: number;
+  /** What counts toward unlocking (§36): verified pushes, or
+   *  semver release tags. Fixed when the lock is created. */
+  countMode: "pushes" | "releases";
   chain: "base" | "base-sepolia";
 };
 
@@ -173,6 +176,7 @@ export function VestingSetupPage() {
     lockAmount: "",
     totalPushes: 10,
     pushesPerMilestone: 10,
+    countMode: "pushes",
     chain: IS_TESTNET ? "base-sepolia" : "base",
   });
   const [bankrTokens, setBankrTokens] = useState<BankrFeeToken[]>([]);
@@ -678,6 +682,7 @@ export function VestingSetupPage() {
           pushesPerMilestone: form.pushesPerMilestone,
           tokensPerMilestone,
           onChainTxHash: lockTxHash,
+          countMode: form.countMode,
           installationId: form.platform === "github" ? installationId : 0,
           streaming: isBankrToken,
           ...(liteVerificationToken
@@ -944,8 +949,39 @@ gl repo create my-project`}</pre>
             ))}
           </div>
 
+          <div>
+            <p className="muted" style={{ marginBottom: "0.5rem" }}>
+              <strong>What counts toward unlocking</strong>
+            </p>
+            <div className="mode-cards">
+              <button
+                type="button"
+                className={`mode-card${form.countMode === "pushes" ? " active" : ""}`}
+                onClick={() => setForm((f) => ({ ...f, countMode: "pushes" }))}
+              >
+                <strong>Pushes</strong>
+                <span className="muted">Every verified push to the production branch counts</span>
+              </button>
+              <button
+                type="button"
+                className={`mode-card${form.countMode === "releases" ? " active" : ""}`}
+                onClick={() => setForm((f) => ({ ...f, countMode: "releases" }))}
+              >
+                <strong>Releases</strong>
+                <span className="muted">
+                  Only published releases count. Ordinary branch pushes are ignored
+                </span>
+              </button>
+            </div>
+            <p className="field-hint">
+              A release is a version tag such as <code>v1.2.0</code> placed on the production
+              branch when a version ships. The choice is fixed when the lock is created, and
+              existing grants never change.
+            </p>
+          </div>
+
           <label>
-            Total verified pushes to unlock everything
+            Total verified {form.countMode === "releases" ? "releases" : "pushes"} to unlock everything
             <input
               type="number"
               min="1"
@@ -954,7 +990,7 @@ gl repo create my-project`}</pre>
             />
           </label>
           <label>
-            Release every N verified pushes
+            Release every N verified {form.countMode === "releases" ? "releases" : "pushes"}
             <input
               type="number"
               min="1"
@@ -1005,9 +1041,15 @@ gl repo create my-project`}</pre>
             <p><strong>Token:</strong> {form.tokenSymbol} ({form.tokenAddress})</p>
             <p><strong>Lock:</strong> {form.lockAmount} {form.tokenSymbol}</p>
             <p>
+              <strong>Counting mode:</strong> <code>countMode: "{form.countMode}"</code> —{" "}
+              {form.countMode === "releases"
+                ? "only published releases count: a version tag such as v1.2.0 on the production branch. Ordinary branch pushes are ignored"
+                : "every verified push to the production branch counts"}
+            </p>
+            <p>
               <strong>Schedule:</strong> {tokensPerMilestoneDisplay} {form.tokenSymbol} per{" "}
-              {form.pushesPerMilestone} verified pushes ({milestonesCount} milestones,{" "}
-              {form.totalPushes} total pushes)
+              {form.pushesPerMilestone} verified {form.countMode === "releases" ? "releases" : "pushes"} ({milestonesCount} milestones,{" "}
+              {form.totalPushes} total {form.countMode === "releases" ? "releases" : "pushes"})
             </p>
           </div>
           <p className="muted">
