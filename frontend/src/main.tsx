@@ -9,6 +9,8 @@ import { CreatePage } from "./pages/CreatePage";
 import { HelpPage } from "./pages/HelpPage";
 import { AgentsPage } from "./pages/AgentsPage";
 import { LaunchPage } from "./pages/LaunchPage";
+import { AboutPage } from "./pages/AboutPage";
+import { LaunchesPage } from "./pages/LaunchesPage";
 import { LaunchWizardPage } from "./pages/LaunchWizardPage";
 import { LinkGithubPage } from "./pages/LinkGithubPage";
 import { lockPathFromRepo, isValidRepoFullName } from "./lib/repoId";
@@ -39,6 +41,8 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
         <Route path="/link-github" element={<LinkGithubPage />} />
         <Route path="/agents" element={<AgentsPage />} />
         <Route path="/launch" element={<LaunchPage />} />
+        <Route path="/about" element={<AboutPage />} />
+        <Route path="/launches" element={<LaunchesPage />} />
         <Route path="/launch/start" element={<LaunchWizardPage />} />
 
         <Route path="/vesting/explore" element={<Navigate to="/" replace />} />

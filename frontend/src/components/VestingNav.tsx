@@ -4,8 +4,10 @@ import { useVestingAuth } from "../hooks/useVestingAuth";
 
 const links = [
   { to: "/", label: "Explore" },
+  { to: "/launches", label: "Launches" },
   { to: "/create", label: "Create lock" },
   { to: "/launch", label: "Launch" },
+  { to: "/about", label: "About" },
   { to: "/help", label: "Help" },
   { to: "/agents", label: "Agents" },
 ];
