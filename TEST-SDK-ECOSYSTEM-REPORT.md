@@ -1264,3 +1264,215 @@ stands). The inline (non-windowed) settlement path's conflict
 semantics are unchanged by design (§39.2). The settler's
 event-time ordering from §38 needed no change — deferral rides
 on it.
+
+---
+
+## §41 — V3 baseline auto-sync (2026-12-02)
+
+Gregory ordered it in his own words ("Build the baseline auto
+sync") after the §37.6 morning readback proved the gap bites in
+production. No operator step remains anywhere in the lock flow.
+
+### 41.1 The bug — three strikes
+
+A GitEscrowV3 grant's `startPushCount` is stamped on-chain from
+the escrow's `knownPushCount` for the repo. The counted-push path
+advances `knownPushCount` only as a best-effort side effect of
+counting (an oracle `reportCount`, or a release carrying the
+total) — and only when the repo already carries a V3 grant. A repo
+whose backend counter ran ahead (pushes counted under a legacy
+grant, or before any V3 grant existed) therefore stamps a new V3
+lock's baseline BELOW the true count, and the grant over-vests:
+milestones earned = repoTotal − startPushCount.
+
+- Strike 1 (§33): pod-money-test needed a manual oracle
+  `reportCount` pre-sync before the two-grant smoke.
+- Strike 2 (§34): Gregory's own V3 POD lock needed the same manual
+  sync (backend counter 3 vs on-chain known 2).
+- Strike 3 (§37.6): the releases-mode grant on pod-test stamped 0
+  against a counter of 3; its FIRST counted release completed the
+  whole grant (2/2, 200 V3S instead of 1/2, 100). Test tokens
+  only — on a real lock this burns the schedule.
+
+### 41.2 Where the sync fires (per entry point)
+
+New module `src/lib/baselineSync.ts`:
+`ensureV3BaselineSynced({chain, repoFullName, platform})` reads
+the backend repo counter (Redis `vesting:pushes:{repoId}`) and
+the escrow's on-chain `knownPushCount`; when known lags, the
+backend's own oracle signer sends `reportCount(counter)` — the
+same machinery the counted-push path uses
+(`src/oracle/releaseOracle.ts`), Builder-Code suffixed — then
+re-reads to confirm. It NEVER throws: a failed sync returns a
+reason and the caller's flow continues; the confirm-time
+assessment below is the loud backstop. Fire points:
+
+- **prepare-lock** — inside `prepareLockTransactions`
+  (`src/lib/lockBuilder.ts`), the single builder behind the agent
+  prepare-lock endpoint, the one-shot agent lock, the MCP lock
+  tools, and lite-path locks (they all flow through it). The sync
+  runs after every validation and before the transactions are
+  returned, so the lock a user signs next stamps the caught-up
+  baseline. `PrepareLockResult` gains a `baselineSync` field.
+- **verify-github** (`POST /api/launch/verify-github`) — after a
+  successful verification. This is the pre-broadcast touchpoint
+  for the flows that never call prepare-lock (the web lock pages
+  build transactions in-browser after verifying), so they are
+  covered too. The response gains `baselineSync` when it applied.
+- **lite verify** (`POST /api/lite/verify`) — same hook for
+  Connect Lite locks.
+- **registration** (`handleRegister`, the path confirm-lock and
+  the web register both land on) — two duties: (a) the
+  confirm-time verification in §41.3; (b) a heal-sync AFTER the
+  grant is recorded, awaited so the response can report it. The
+  heal advances `knownPushCount` to the CURRENT counter for the
+  NEXT lock; it can never rewrite the stamp of the grant that
+  just landed (that stamp is already fixed on-chain, and must
+  stay so).
+
+### 41.3 Confirm-time verification semantics
+
+For every V3 registration, the stamped baseline (read from chain:
+`getGrant(grantId).startPushCount`, falling back to the Locked
+event) is compared against the repo counter AS IT STOOD when the
+lock landed — reconstructed by counting accepted push-log
+entries timestamped at or before the lock block's time minus a
+120-second grace. The grace excludes the multi-lock design's
+accepted seconds-wide residual race (a push whose count and whose
+`reportCount` straddle the lock); every observed strike lagged by
+hours to days, far outside it. The push log retains the newest
+200 entries, so on a hyperactive repo the reconstruction can
+UNDERSTATE the counter at lock time — which can only suppress a
+warning, never fabricate one. Verdicts, returned as a `baseline`
+block in the registration response and forwarded by confirm-lock
+(whose `replyText` also gains a ⚠ line on a warning):
+
+- **exact** — stamp == counter at lock time. The norm.
+- **ahead** — stamp > counter at lock time: the safe direction.
+  A push counted between prepare and lock whose report landed
+  first lands here; that push is correctly excluded from the new
+  grant. Informational note only.
+- **behind** — stamp < counter at lock time: the over-vesting
+  signature. Recorded on the grant record as `baselineWarning`,
+  logged at error level, returned in the registration and
+  confirm responses, and surfaced on grant status entries
+  (`buildGrantEntries` now emits `baselineWarning`). Never
+  silent. After the sync this should be unreachable; leg D of
+  the acceptance suite proves the net catches it when a lock
+  bypasses prepare entirely.
+
+### 41.4 Contract facts relied on (GitEscrowV3.sol)
+
+- `reportCount` (line ~340) is oracle-only and MONOTONE: it sets
+  `knownPushCount[repoId] = total` only when the total is
+  greater; an at-or-below value is a silent no-op — it never
+  reverts and never regresses the counter. Duplicate or racing
+  syncs are therefore harmless on-chain; the read-first check
+  exists to avoid wasting oracle gas on a no-op send (leg C
+  asserts the oracle nonce does not move on a current repo).
+- `lock()` (line ~180) stamps `startPushCount =
+  knownPushCount[repoId]` at execution time — which is why the
+  sync belongs at prepare time (before signing), not only at
+  confirm.
+- `release()` also advances `knownPushCount` (line ~365), which
+  is why repos with an active V3 grant stay in sync on their own
+  (leg C's precondition) and only V3-less counting history lags.
+- Race safety in the backend: syncs for the same repo are
+  serialised in-process (a promise chain per repo key), so a
+  second caller observes the first caller's result instead of
+  sending a duplicate; cross-process duplicates remain harmless
+  by monotonicity. A push counting mid-flow only ever moves both
+  counters forward.
+
+Scope discipline: V2/legacy grants untouched (grant-relative
+basis, no baseline concept — the sync skips any chain whose
+configured escrow is not V3, and registration assesses V3 locks
+only); FeeStreamEscrow untouched; no change to counting, swarm,
+CI, or settler semantics; existing grants unaffected — the sync
+fires only on NEW lock preparation/registration. Skill texts
+unchanged: the new response fields are additive and
+self-describing; `docs/agent.md` gained a short "V3 baselines:
+the auto-sync" section (36,633 bytes served).
+
+### 41.5 Acceptance — new suite run-baseline-sync.sh, 36/36
+
+Driven through the REAL pipeline (processPushForGrant /
+processReleaseForGrant for counting, the real
+prepareLockTransactions for locks, verbatim execution of the
+prepared transactions, the real POST /api/vesting/register):
+
+- **Leg A (pushes — the §37.6 scenario):** repo with 3 pushes
+  counted under a legacy grant (counter 3, V3 known 0) → prepare
+  fires the sync (known 0 → 3, reportCount tx returned) → lock
+  stamps 3 → registration verdict "exact", no warning → first
+  counted push pays the legacy milestone + exactly ONE V3
+  milestone; grant at 1/2, still active.
+- **Leg B (releases):** same shape with `countMode: "releases"`
+  (legacy grant completed first, exactly pod-test's shape) →
+  sync fires, stamp 3, verdict "exact" → the first counted
+  release (a real tag resolution against the fixture GitHub)
+  pays exactly ONE milestone; grant at 1/2, still active.
+- **Leg C (race + no wasted gas):** prepare on an already-current
+  repo sends NO reportCount (oracle nonce unchanged, `synced:
+  false`); a push counting between prepare and lock (its report
+  landing first) is excluded — the lock stamps 4 against a
+  prepare-time counter of 3; registration verdict "ahead" with
+  the informational note and no warning; the next push pays
+  exactly one milestone for the new grant.
+- **Leg D (backstop):** a V3 lock placed directly on-chain with
+  NO prepare stamps the stale 0 → registration verdict "behind",
+  the loud warning recorded on the grant record — and the
+  registration heal-sync fires (known 0 → 3), protecting the
+  next lock.
+
+One existing expectation changed, deliberately:
+`tests/e2e/multigrant-register.ts` Phase B pre-sets a repo
+counter of 7 and previously asserted the prepared lock stamps
+baseline 0 — that expectation encoded the bug itself. With the
+sync inside prepare, the lock now stamps 7; the check (count
+unchanged at 45) asserts 7 with a §41 comment.
+
+### 41.6 Regression battery — all baselines held
+
+baseline-sync 36/36 (new) · multigrant 45 · settler-defer 27 ·
+swarm-window 59 · swarm 37 · ci-gate 27 · releases 30 ·
+reputation 39 · stitched 72/72 · recount 24 · launch-gate 87 ·
+fee-lock 118 · onboard 21 · cutover 27 · rewards 28 ·
+attestation 21 checks / 0 failures · launch-exclusions 14 ·
+concurrency 11 · mcp-remote ALL PASS · pr-credit rc 0 ·
+lite-connect 31 · lite-bell 16 · lite-sweep 7. Typecheck:
+exactly the 5 pre-existing src errors, none in touched files.
+(Attestation's first battery run failed on the known scratch
+environment fault — `mcp/node_modules` missing in the fresh
+tree, the same fault §39.4 recorded; with it linked, the suite
+passes 0 failures.)
+
+### 41.7 Deploy + live verification
+
+- Pushes (Git Data API scoped pattern, 12 paths, blob-identical
+  on both branches): production `ship/pr-credit-and-rewards`
+  cc739fea → **4dc6f1fd39137584e97f4632dd900cbe64caa6b4**;
+  review `codex-review-round2` 9638de14 →
+  **85cdcf1dcea861029382a2cf591110097db39da7** (code mirror;
+  this section appends on top).
+- Railway deployment **61ec57d6-b201-42c3-8c6b-8fd14cb72639**
+  SUCCESS (2026-12-02T14:37:39Z) on the production push.
+- Live controls after deploy: `/health` ok, swarm policy intact
+  ({mandatory: true, windowHours: 6, quorum: 2}), Connect Lite
+  enabled; agent.md serves 36,633 bytes on BOTH hosts with the
+  new auto-sync section. Prepare-lock positive control with
+  Gregory's verified pair (build-only, nothing signed):
+  verify-github returned verified (installationId 141219448)
+  WITH the new `baselineSync` block — {applied: true, synced:
+  false, counter: 6, knownBefore: 6, knownAfter: 6, "already in
+  sync"} — and prepare-lock returned escrowVersion 3 with the
+  same no-op sync. The repo's counter advanced 3 → 6 since §34
+  through ordinary counted pushes, and the counted-push path
+  kept `knownPushCount` in step the whole way: the no-op is the
+  expected live result for this repo. Gregory's existing grants
+  are untouched — his V3 grant's stamped baseline (3) is fixed
+  on-chain, and the sync fires only on new lock
+  preparation/registration. No pushes were manufactured on real
+  repos; no user wallet signed anything.
+
+§40 remains reserved for the paused Connect Lite live loop.
