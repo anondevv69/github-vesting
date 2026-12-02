@@ -58,6 +58,7 @@ import { handleAdminDeleteGrant } from "./api/adminGrants";
 import { handleAdminBackfillPushes } from "./api/adminBackfill";
 import { handleGithubInstallationLookup } from "./api/githubInstall";
 import { handleLaunchVerifyGithub, handleLaunchEnrollmentLookup, handleLaunchedProjects, handlePrepareLaunch, handleCountAttestation, handleLaunchOnboard } from "./api/launchVerify";
+import { handleLaunchDirectory } from "./api/launchDirectory";
 import {
   handleEnrolReviewer,
   handleReviewPush,
@@ -237,6 +238,7 @@ app.post("/api/launch/onboard", (req, res) => void handleLaunchOnboard(req, res)
 app.post("/api/launch/count-attestation", (req, res) => void handleCountAttestation(req, res));
 app.get("/api/launch/enrollment", (req, res) => void handleLaunchEnrollmentLookup(req, res));
 app.get("/api/launch/projects", (req, res) => void handleLaunchedProjects(req, res));
+app.get("/api/launch/directory", (req, res) => void handleLaunchDirectory(req, res));
 
 // ─── Connect Lite (public repos, locks only — design AUTO-CONNECT-LITE) ─────
 app.post("/api/lite/connect/start", (req, res) => void handleLiteConnectStart(req, res));
