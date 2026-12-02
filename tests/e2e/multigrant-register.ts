@@ -7,7 +7,8 @@
  *   repo2 = testowner/multigrant (fresh repo, counter pre-set to 7)
  *   - prepare-lock returns escrowVersion 3 + expectedGrantId, and
  *     the Locked event's grantId matches it (no competing lock);
- *   - V3 registration succeeds, records grantId + startPushCount 0
+ *   - V3 registration succeeds, records grantId + startPushCount
+ *     (§41: the prepare-time auto-sync stamps the pre-set counter, 7)
  *     from chain, and does NOT reset the repo counter (SET NX);
  *   - a second V3 registration succeeds beside the first (no 409);
  *   - a V2-escrow lock registration is refused 409 while grants
@@ -125,7 +126,11 @@ async function main() {
   const reg1 = await register(repo2, lock1.hash, 100n * E18, 2, lock1.grantId);
   check("V3 registration #1 ok", reg1.status === 200 && reg1.body.ok === true, JSON.stringify(reg1.body).slice(0, 200));
   check("registration returns the recorded grantId", (reg1.body as { grantId?: string }).grantId === lock1.grantId);
-  check("grant baseline recorded from chain (0)", (reg1.body as { grant?: { startPushCount?: number } }).grant?.startPushCount === 0);
+  // §41: prepare-lock's baseline auto-sync caught the escrow's
+  // knownPushCount up to the pre-set backend counter (7) BEFORE the
+  // lock was built, so the lock stamps 7 — the pre-§41 expectation
+  // (0) encoded the stale-baseline bug itself (§33/§34/§37.6).
+  check("grant baseline recorded from chain (7 — §41 auto-sync)", (reg1.body as { grant?: { startPushCount?: number } }).grant?.startPushCount === 7);
   check("counter NOT reset by V3 registration (still 7)", (await redis.get(KEYS.pushCount(repo2Id))) === "7");
 
   // grantId cross-check: a wrong expected grantId is a hard error.

@@ -67,6 +67,9 @@ export async function buildGrantEntries(repoId: string, grants: GrantRecord[]) {
       pushesPerMilestone: g.pushesPerMilestone,
       tokensPerMilestone: g.tokensPerMilestone,
       startPushCount: g.startPushCount ?? null,
+      // §41: non-null only when registration found the stamped
+      // baseline behind the counter at lock time (over-vesting).
+      baselineWarning: g.baselineWarning ?? null,
       verifiedPushCount: relative,
       lastPaidMilestone: g.lastPaidMilestone,
       status: g.status,

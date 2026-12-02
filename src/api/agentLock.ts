@@ -38,6 +38,7 @@ import {
   getVestingChainConfig,
   type VestingChainKey,
 } from "../lib/chains";
+import { getGrantById } from "../lib/redis";
 
 function resolveChain(req: Request): VestingChainKey {
   const raw = String(
@@ -656,7 +657,11 @@ export async function handleAgentConfirmLock(req: Request, res: Response): Promi
     const recordedGrantId = (mockRes.body as { grantId?: string })?.grantId;
     const link = lockUrl(normalizedRepo);
     const replyText = `Lock already active for ${normalizedRepo}.\n${link}`;
-    res.json({ ok: true, alreadyRegistered: true, ...(recordedGrantId ? { grantId: recordedGrantId } : {}), ...(eventGrantId ? { grantId: eventGrantId } : {}), replyText, tweetReply: replyText, statusUrl: link });
+    // §41: surface a stored baseline warning on re-confirm too.
+    const existingGrant = eventGrantId
+      ? await getGrantById(eventGrantId).catch(() => null)
+      : null;
+    res.json({ ok: true, alreadyRegistered: true, ...(recordedGrantId ? { grantId: recordedGrantId } : {}), ...(eventGrantId ? { grantId: eventGrantId } : {}), replyText, tweetReply: replyText, statusUrl: link, ...(existingGrant?.baselineWarning ? { baselineWarning: existingGrant.baselineWarning } : {}) });
     return;
   }
 
@@ -672,11 +677,28 @@ export async function handleAgentConfirmLock(req: Request, res: Response): Promi
   }
 
   const link = lockUrl(normalizedRepo);
-  const replyText =
+  // §41: forward registration's baseline verification (the V3
+  // stamp-vs-counter judgement) into the confirm response — a
+  // "behind" verdict is loud here and in replyText, never silent.
+  const regBaseline = (
+    mockRes.body as {
+      baseline?: {
+        startPushCount: number;
+        counterAtLock: number;
+        verdict: "exact" | "ahead" | "behind";
+        note?: string;
+        warning?: string;
+      };
+    }
+  )?.baseline;
+  let replyText =
     `GitHub vesting lock created — ${normalizedRepo}\n` +
     `${formatTokenAmount(locked.amount.toString())} locked · ` +
     `${locked.totalPushesRequired} verified pushes to complete\n\n` +
     link;
+  if (regBaseline?.warning) {
+    replyText += `\n\n⚠ ${regBaseline.warning}`;
+  }
 
   const registeredGrant = (mockRes.body as { grant?: { grantId?: string } })?.grant;
   res.json({
@@ -689,6 +711,7 @@ export async function handleAgentConfirmLock(req: Request, res: Response): Promi
     statusUrl: link,
     replyText,
     tweetReply: replyText,
+    ...(regBaseline ? { baseline: regBaseline } : {}),
   });
 }
 

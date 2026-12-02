@@ -544,6 +544,37 @@ releases-mode lock with `totalPushes: 50, pushesPerMilestone: 1`
 
 ---
 
+## V3 baselines: the auto-sync
+
+A GitEscrowV3 grant vests only on counted events after its
+`startPushCount` — the repo's counted total stamped on-chain at
+lock time from the escrow's `knownPushCount`. The platform keeps
+that baseline correct automatically; there is no operator step:
+
+- **Prepare time:** verify-github, lite verify, and prepare-lock
+  all run the baseline sync first — if the escrow's
+  `knownPushCount` lags the backend's repo counter (pushes counted
+  before any V3 grant existed, e.g. under a legacy grant), the
+  backend's oracle calls `reportCount` to catch it up BEFORE the
+  lock transaction is built. Responses carry a `baselineSync`
+  object (`synced` says whether a transaction was sent; an
+  already-current repo sends none). `reportCount` is monotone
+  on-chain, so repeat or racing syncs are harmless no-ops.
+- **Confirm time:** registration compares the stamped
+  `startPushCount` against the counted total at lock time and
+  returns a `baseline` verdict. `"exact"` is the norm. `"ahead"`
+  (a push counted between prepare and lock whose report landed
+  first) is the safe direction and comes with an informational
+  note — that push is excluded from the new grant. `"behind"`
+  would mean over-vesting: it is recorded on the grant as a loud
+  `baselineWarning` (also shown on grant status surfaces) and
+  should never occur — report it if you ever see one.
+
+V2 and legacy grants have no baseline (their release basis is
+grant-relative) and are untouched by the sync.
+
+---
+
 ## CI checks gate
 
 At settlement of a counted-candidate event (push or release), the

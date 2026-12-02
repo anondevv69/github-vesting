@@ -49,6 +49,7 @@ import {
   parseProofFile,
 } from "../lib/liteFiles";
 import { publicRepoReader } from "../github/repoReads";
+import { ensureV3BaselineSynced } from "../lib/baselineSync";
 
 const PRODUCTION_BRANCHES = new Set(["main", "master", "production", "prod"]);
 
@@ -361,6 +362,14 @@ export async function handleLiteVerify(req: Request, res: Response): Promise<voi
     res.status(403).json({ ok: false, error: outcome.error, code: outcome.code });
     return;
   }
+  // §41 baseline auto-sync: lite verify is the pre-broadcast
+  // touchpoint for lite-path locks — catch the V3 escrow's
+  // knownPushCount up with the backend repo counter before any
+  // lock is signed (prepare-lock re-runs it, idempotently).
+  const baselineSync = await ensureV3BaselineSynced({
+    chain,
+    repoFullName: outcome.claims.repo,
+  });
   res.json({
     ok: true,
     verified: true,
@@ -373,6 +382,7 @@ export async function handleLiteVerify(req: Request, res: Response): Promise<voi
     wallet: outcome.claims.wallet,
     githubLogin: outcome.claims.githubLogin,
     connectionId: outcome.claims.connectionId,
+    ...(baselineSync.applied ? { baselineSync } : {}),
     note: "This token prepares and confirms LOCKS only. Launches still require the GitHub App verification (POST /api/launch/verify-github).",
   });
 }

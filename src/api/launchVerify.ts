@@ -32,6 +32,7 @@ import {
   recordPreparedLaunch,
 } from "../lib/launchRecognition";
 import { issueCountAttestation } from "../lib/countAttestation";
+import { ensureV3BaselineSynced } from "../lib/baselineSync";
 import { onboardProjectLaunch, LaunchOnboardError } from "../lib/launchOnboarding";
 
 /**
@@ -541,6 +542,17 @@ export async function handleLaunchVerifyGithub(req: Request, res: Response): Pro
     return;
   }
 
+  // §41 baseline auto-sync: verification is the pre-broadcast
+  // touchpoint every App-path lock flow passes through (agent
+  // prepare-lock, the web lock pages, the launch wizard) — catch
+  // the V3 escrow's knownPushCount up with the backend repo counter
+  // here, before any lock transaction is signed. prepare-lock
+  // re-runs it (idempotent); registration verifies the outcome.
+  const baselineSync = await ensureV3BaselineSynced({
+    chain,
+    repoFullName: normalizeRepoFullName(repo),
+  });
+
   res.json({
     ok: true,
     verified: true,
@@ -552,6 +564,8 @@ export async function handleLaunchVerifyGithub(req: Request, res: Response): Pro
     verificationToken: outcome.token,
     expiresAt: outcome.expiresAt,
     expiresInSec: outcome.claims.exp - outcome.claims.iat,
+    ...(baselineSync.applied ? { baselineSync } : {}),
     next: "Present verificationToken to POST /api/agent/prepare-lock, /api/agent/lock and /api/agent/confirm-lock (body field or x-launch-verification header) before it expires.",
   });
 }
+
