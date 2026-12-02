@@ -12,6 +12,14 @@ const links = [
   { to: "/agents", label: "Agents" },
 ];
 
+// Active on an exact match or on a subroute of the item's own section
+// ("/launch/start" lights up Launch). Segment-boundary matching keeps
+// sibling paths apart: "/launches" must not light up "/launch".
+function isNavActive(pathname: string, to: string) {
+  if (to === "/") return pathname === "/";
+  return pathname === to || pathname.startsWith(`${to}/`);
+}
+
 export function VestingNav() {
   const { pathname } = useLocation();
   const { wallet, githubUser, connectWallet, connectGitHub, disconnectWallet, disconnectGitHub } = useVestingAuth();
@@ -27,7 +35,7 @@ export function VestingNav() {
           <Link
             key={to}
             to={to}
-            className={pathname === to || (to !== "/" && pathname.startsWith(to)) ? "active" : ""}
+            className={isNavActive(pathname, to) ? "active" : ""}
           >
             {label}
           </Link>
