@@ -1476,3 +1476,45 @@ passes 0 failures.)
   repos; no user wallet signed anything.
 
 §40 remains reserved for the paused Connect Lite live loop.
+
+---
+
+## §40 — CONNECT LITE LIVE LOOP: the §38 open leg closed on real GitHub (2026-12-02)
+
+§38 shipped Connect Lite and proved the path in fixture suites, but the live loop on a real repo waited on the repo owner's platform identity. Gregory authorized the run as-agent on 2026-12-01 ("Knock them all out") and, after the first attempt stopped on a flagged tool result (see §40.1), approved proceeding on the connect flow's own outputs on 2026-12-02 ("Proceed with the loop"). The loop is now proven end to end against production and real GitHub Actions: connect → secret → files → active → lite grant → real push → real workflow bell → swarm window open. Actors: the oracle wallet `0x6dfc5fc9…c034aB` (linked to @anondevv69; the connection's wallet) and the V3S test token only. Gregory's Bankr wallet and real POD were never touched. Repo: `anondevv69/pod-lite-test` (public, id 1480028103), which has **no GitHub App installation** — the doorbell is the only delivery path into the pipeline for this repo, which is what makes the run a proof.
+
+### 40.1 State recovery — the saved response was gone; the platform's own endpoints recovered it
+
+The stopped run's connect/start response (with the shown-once HMAC secret) was saved under `/tmp`, which did not survive to the resume: the file was gone. The pending connection `ltc_2a0ba38b62d91e70985a3c8c` still existed server-side in `pending-proof`, but it was unrecoverable as it stood: `rotate` can re-issue the derived HMAC secret, yet the proof **nonce** lives only in the server record and the lost start response, and `connect/verify` demands the exact nonce inside the committed proof file. Recovery therefore used only designed endpoints, in order:
+
+- `POST /api/lite/disconnect` for `ltc_2a0ba38b62d91e70985a3c8c`, authorized by an oracle-wallet signature over the disconnect message → state `revoked`. (First attempt returned 403 `LITE_NOT_AUTHORIZED` for a tooling reason worth recording: eth-account's `HexBytes.hex()` omits the `0x` prefix and viem's `isHex` requires it — the signature was valid, the encoding was not. Prefixing fixed it; the same lesson as the legacy-tx checksum rule.)
+- Fresh `POST /api/lite/connect/start` with the oracle signature → new connection **`ltc_a21e3058919b32e7be92bec3`**, `pending-proof`, HMAC, proof expiry 2026-12-03T16:00:58Z. The full response was saved to durable storage (`hidden_files/`, perms 600), not `/tmp` alone.
+
+Both connection ids are the record: `ltc_2a0ba38b…` (created by the stopped run, revoked unproven) and `ltc_a21e3058…` (the connection this loop ran on).
+
+### 40.2 Connect — secret, files, activation
+
+- **Actions secret:** `PROOFOFDEV_SECRET` set on pod-lite-test through the GitHub Actions secrets API (repo public key + PyNaCl sealed-box encryption via Gregory's stored GitHub credential) and confirmed present in the repo's secret list. The plaintext was never printed anywhere, including this report.
+- **Files committed verbatim** from the start response to `main` via the Git Data API, as-agent with attribution: commit `adfb207069aad8519b2efe1f22ce738cff013ac4` (proof `.proofofdev/connect.json`, 172 bytes; workflow `.github/workflows/proofofdev.yml`, 1,627 bytes). That commit's own Actions run (`46921844946`, success) rang while the connection was activating; its SHA never became a candidate (`candidate: null`, window `none`) — the connect files are not a counted push, exactly as designed.
+- **Activation:** `POST /api/lite/connect/verify` with the oracle signature → `state: "active"`; `GET /api/lite/status` readback agrees (HMAC, production branch `main`).
+
+### 40.3 The lite lock — grant `0x43ebdf90…f45bfe8c`, `connectionVia: "lite"`
+
+- `POST /api/lite/verify` issued the lock-purpose token (`via: "lite"`, connectionId `ltc_a21e3058…`) and carried the §41 `baselineSync` block as a live no-op: `{applied: true, synced: false, counter: 0, knownBefore: 0, knownAfter: 0, "already in sync"}` — the same no-op returned inside prepare-lock.
+- `prepare-lock` (100 V3S, 2 pushes, 1 per milestone, pushes mode) returned `escrowVersion: 3` and `expectedGrantId 0x43ebdf90ba048345ee42a53a008f9569ae9eae8c37a089a5cc500e3af45bfe8c`. Calldata decoded and asserted before signing: approve target is the V3S token with `approve(spender = 0x71A9848e…16eC5, 100 V3S)`; the lock call targets the GitEscrowV3 pin with `repoId = keccak256("anondevv69/pod-lite-test")`, the V3S token, 100 V3S, 2 pushes, 1 per milestone; both `value` 0, chainId 8453.
+- Broadcast by the oracle wallet: approve tx `0x6cad6b1bbb2c452e71210146ed43298bab563be5923c49c7567ea9df9b8fa06c` (block 65185409), lock tx `0x3a4896c3e9c767951973026e424ec4a24d3f86d3875ab9765d855265d0a3e080` (block 65185425, status 1). Two transport incidents on the way, both outside the platform and neither costing a duplicate: the public Base RPC dropped a connection mid-`eth_gasPrice` (retry + fallback endpoint) and eth-account rejected the lowercase `to` at signing time (checksum fix, the standing lesson). The lock was broadcast exactly once.
+- `confirm-lock` with a fresh lite token → grant **active**: `connectionVia: "lite"`, `liteConnectionId: "ltc_a21e3058919b32e7be92bec3"`, `installationId: 0`, `escrowVersion: 3`, 100 V3S locked, 50 V3S per milestone, `startPushCount: 0`, and the §41 baseline verdict `"exact"` (counter 0 at lock time). The grant readback and the lock page's embedded lite block agree.
+
+### 40.4 The push, the bell, the window
+
+- One real code push, as-agent with attribution: commit `3fe870eef5b8ee65e6629a226d1bc6d5a9a67861` adding `src/review-window.js` + `test/review-window.test.js` (a dependency-free review-window utility; its 7 `node:test` cases were run locally first, 7/7 passing).
+- The repo's real GitHub Actions workflow fired on the push: run `46922729145` ("proofofdev"), **success**, created 2026-12-02T16:08:17Z. The doorbell landed in production at `lastBellAt 2026-12-02T16:08:21.677Z`; the candidate was recorded and the swarm window opened at **2026-12-02T16:08:22Z**, expiring **2026-12-02T22:08:22Z**.
+- Production readbacks: `GET /api/agent/push-reviews` for the SHA shows the candidate with window `state: "open"` and quorum 0/2; the lock detail's lite block names **`lastVerifiedEventSha: 3fe870eef5b8ee65e6629a226d1bc6d5a9a67861`**; `GET /api/lite/status` shows `bellCount: 2` (the two workflow runs), `droppedBells: 0`, `grantVia: "lite"`. A reconciliation sweep pass at 16:02:25Z had already run against the connection as a no-op — nothing pre-activation was backfilled, per the sweep-base rule.
+
+### 40.5 Settlement — pending by design, expected terminal recorded in advance
+
+No independent reviewer is enrolled yet (the §37 leg-0 boundary is unchanged), so this window settles by **verifier fallback** at expiry, 2026-12-02T22:08:22Z. Expected terminal, stated before it happens: the push counts (grant 0/2 → **1/2**), **50 V3S** releases to the oracle wallet, and `ciStatus` reads `"none"` — the only check run on the commit is the doorbell's own `proofofdev-ring`, which the CI gate excludes by name on every path. A short readback after expiry closes the leg completely; nothing about the outcome can change the connect → bell → window proof above, which is complete.
+
+### 40.6 Deviations
+
+None from the adopted design or the seven decisions. The one departure from the run's own first attempt is §40.1: the resume proceeded on a **fresh** connection instead of the stopped run's saved state, because that state no longer existed anywhere — recovered through the platform's designed disconnect/start endpoints under Gregory's explicit approval, with both connection ids recorded.
