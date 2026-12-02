@@ -116,9 +116,11 @@ const GUARANTEES = [
   },
 ];
 
+const FLOW = ["Verify", "Launch", "Lock", "Push", "Unlock"];
+
 export function AboutPage() {
   return (
-    <div className="vesting-page vesting-page--wide">
+    <div className="vesting-page vesting-page--wide about-page">
       <VestingNav />
 
       <header>
@@ -128,115 +130,140 @@ export function AboutPage() {
         </p>
       </header>
 
-      <section className="vesting-card launch-cta">
-        <h2>The idea</h2>
-        <p>
-          With Claude, anyone is one prompt away from building something and deploying a token.
-          On a normal launchpad, that prompt is the whole story: the token exists, and nothing
-          connects it to the work that was promised.
-        </p>
-        <p>
-          Proof of Dev makes the prompt the start instead. A token launched here has its supply
-          locked at launch, and the lock opens only as the builder keeps shipping real code to
-          the project&apos;s repo. The token funds the project it names. Holding it means backing
-          the original concept with more work, because the supply behind it unlocks exactly as
-          fast as the builder builds, and no faster.
-        </p>
-        <p className="launch-pod__note">
-          The same rule binds the platform itself. POD, the platform and reward token, is locked
-          against the platform&apos;s own repo, and its grants unlock on counted pushes like any
-          other project here.
-        </p>
+      <section className="about-section">
+        <div className="vesting-card launch-cta about-idea">
+          <h2>The idea</h2>
+          <p>
+            With Claude, anyone is one prompt away from building something and deploying a token.
+            On a normal launchpad, that prompt is the whole story: the token exists, and nothing
+            connects it to the work that was promised.
+          </p>
+          <p>
+            Proof of Dev makes the prompt the start instead. A token launched here has its supply
+            locked at launch, and the lock opens only as the builder keeps shipping real code to
+            the project&apos;s repo. The token funds the project it names. Holding it means backing
+            the original concept with more work, because the supply behind it unlocks exactly as
+            fast as the builder builds, and no faster.
+          </p>
+          <p className="launch-pod__note">
+            The same rule binds the platform itself. POD, the platform and reward token, is locked
+            against the platform&apos;s own repo, and its grants unlock on counted pushes like any
+            other project here.
+          </p>
+        </div>
       </section>
 
-      <h2>How a token is deployed here</h2>
-      <div className="launch-steps">
-        {STEPS.map((s, i) => (
-          <article key={s.title} className="vesting-card launch-step">
-            <span className="launch-step__num" aria-hidden>
-              {i + 1}
-            </span>
-            <div>
-              <h3>{s.title}</h3>
+      <section className="about-section">
+        <h2>How a token is deployed here</h2>
+        <ol className="about-flow" aria-label="The flow at a glance">
+          {FLOW.map((f, i) => (
+            <li key={f}>
+              <span className="about-flow__chip">{f}</span>
+              {i < FLOW.length - 1 && (
+                <span className="about-flow__arrow" aria-hidden>
+                  →
+                </span>
+              )}
+            </li>
+          ))}
+        </ol>
+        <div className="launch-steps">
+          {STEPS.map((s, i) => (
+            <article key={s.title} className="vesting-card launch-step about-step">
+              <div className="about-step__head">
+                <span className="about-step__num" aria-hidden>
+                  {String(i + 1).padStart(2, "0")}
+                </span>
+                <h3>{s.title}</h3>
+              </div>
               <p>{s.body}</p>
-            </div>
-          </article>
-        ))}
-      </div>
-
-      <h2>The guarantees</h2>
-      <div className="launch-guarantees">
-        {GUARANTEES.map((g) => (
-          <article key={g.title} className="vesting-card launch-guarantee">
-            <h3>{g.title}</h3>
-            <p>{g.body}</p>
-          </article>
-        ))}
-      </div>
-
-      <section className="vesting-card launch-pod">
-        <h2>Proof of Dev (POD)</h2>
-        <p className="muted">The worked example: platform token and reward token in one</p>
-        <dl className="launch-pod__facts">
-          <div>
-            <dt>Pair</dt>
-            <dd>POD / ANTc (tokenized Anthropic)</dd>
-          </div>
-          <div>
-            <dt>Chain</dt>
-            <dd>Base</dd>
-          </div>
-          <div>
-            <dt>Contract</dt>
-            <dd>
-              <a
-                href="https://basescan.org/token/0x56a92c2453578897C0682c2D46488DC217e57D4e"
-                target="_blank"
-                rel="noreferrer"
-                className="launch-pod__address"
-              >
-                0x56a92c2453578897C0682c2D46488DC217e57D4e
-              </a>
-            </dd>
-          </div>
-          <div>
-            <dt>Fees</dt>
-            <dd>
-              POD&apos;s own creator fees split 50/50, half to the launcher wallet and half to the
-              platform treasury, which recycles its share into the rewards pool
-            </dd>
-          </div>
-          <div>
-            <dt>Lock</dt>
-            <dd>
-              Two grants against anondevv69/github-vesting, one over 100 counted pushes and one
-              over 50, both unlocking as the platform&apos;s own code ships
-            </dd>
-          </div>
-        </dl>
-        <p className="launch-pod__note">
-          Live progress for POD and every other platform launch is on the{" "}
-          <Link to="/launches">Launches</Link> tab, and grant by grant on the{" "}
-          <Link to="/lock/anondevv69/github-vesting">lock page</Link>.
-        </p>
+            </article>
+          ))}
+        </div>
       </section>
 
-      <section className="vesting-card launch-cta">
-        <h2>Start</h2>
-        <p className="muted">
-          Launch a token with the web wizard or through your agent, or lock an existing token
-          against your repo and start unlocking it by shipping.
-        </p>
-        <div className="agents-card__actions">
-          <Link to="/launch" className="btn btn-sm">
-            Launch a token
-          </Link>
-          <Link to="/launches" className="btn btn-ghost btn-sm">
-            See the launches
-          </Link>
-          <Link to="/agents" className="btn btn-ghost btn-sm">
-            Deploy with your agent
-          </Link>
+      <section className="about-section">
+        <h2>The guarantees</h2>
+        <div className="launch-guarantees">
+          {GUARANTEES.map((g) => (
+            <article key={g.title} className="vesting-card launch-guarantee about-guarantee">
+              <h3>{g.title}</h3>
+              <p>{g.body}</p>
+            </article>
+          ))}
+        </div>
+      </section>
+
+      <section className="about-section">
+        <div className="vesting-card launch-pod about-pod">
+          <h2>Proof of Dev (POD)</h2>
+          <p className="muted">The worked example: platform token and reward token in one</p>
+          <dl className="launch-pod__facts">
+            <div>
+              <dt>Pair</dt>
+              <dd>POD / ANTc (tokenized Anthropic)</dd>
+            </div>
+            <div>
+              <dt>Chain</dt>
+              <dd>Base</dd>
+            </div>
+            <div>
+              <dt>Contract</dt>
+              <dd>
+                <a
+                  href="https://basescan.org/token/0x56a92c2453578897C0682c2D46488DC217e57D4e"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="launch-pod__address"
+                >
+                  0x56a92c2453578897C0682c2D46488DC217e57D4e
+                </a>
+              </dd>
+            </div>
+            <div>
+              <dt>Fees</dt>
+              <dd>
+                POD&apos;s own creator fees split 50/50, half to the launcher wallet and half to the
+                platform treasury, which recycles its share into the rewards pool
+              </dd>
+            </div>
+            <div>
+              <dt>Lock</dt>
+              <dd>
+                Two grants against anondevv69/github-vesting, one over 100 counted pushes and one
+                over 50, both unlocking as the platform&apos;s own code ships
+              </dd>
+            </div>
+          </dl>
+          <div className="agents-card__actions">
+            <Link to="/launches" className="btn btn-sm">
+              See POD on Launches
+            </Link>
+            <Link to="/lock/anondevv69/github-vesting" className="btn btn-ghost btn-sm">
+              Grant by grant lock page
+            </Link>
+          </div>
+        </div>
+      </section>
+
+      <section className="about-section">
+        <div className="vesting-card launch-cta">
+          <h2>Start</h2>
+          <p className="muted">
+            Launch a token with the web wizard or through your agent, or lock an existing token
+            against your repo and start unlocking it by shipping.
+          </p>
+          <div className="agents-card__actions">
+            <Link to="/launch" className="btn btn-sm">
+              Launch a token
+            </Link>
+            <Link to="/launches" className="btn btn-ghost btn-sm">
+              See the launches
+            </Link>
+            <Link to="/agents" className="btn btn-ghost btn-sm">
+              Deploy with your agent
+            </Link>
+          </div>
         </div>
       </section>
 

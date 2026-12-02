@@ -2860,16 +2860,16 @@ a.fee-recipient-card__handle:hover {
 
 /* ─── Launches directory (/launches) ────────────────────────────────────── */
 .launch-dir__card {
-  padding: 1rem 1.1rem;
-  margin-bottom: 1rem;
+  padding: 1.25rem 1.35rem;
+  margin-bottom: 1.25rem;
 }
 
 .launch-dir__head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 0.75rem;
-  margin-bottom: 0.85rem;
+  margin-bottom: 1rem;
 }
 
 .launch-dir__head h3 {
@@ -2893,4 +2893,243 @@ a.fee-recipient-card__handle:hover {
   gap: 0.75rem;
   font-size: 0.8125rem;
   color: var(--text-muted);
+}
+
+/* ─── Polish pass: /launches + /about (§42.8) ───────────────────────────── */
+/* Page-scoped only: launch-dir__* appears solely on /launches, about-*
+   solely on /about. Shared launch-* rules are overridden here under the
+   .about-page scope so /launch keeps its previous rendering. */
+
+.launch-dir__summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.75rem;
+  margin-bottom: 1.25rem;
+}
+
+@media (max-width: 720px) {
+  .launch-dir__summary {
+    grid-template-columns: 1fr;
+  }
+}
+
+.launch-dir__sum {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 0.9rem 1.1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.launch-dir__sum-value {
+  font-size: 1.25rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.launch-dir__sum-label {
+  font-size: 0.6875rem;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.launch-dir__sum-note {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.launch-dir__sum-bar {
+  margin-top: 0.45rem;
+}
+
+.launch-dir__id {
+  display: flex;
+  align-items: center;
+  gap: 0.8rem;
+  min-width: 0;
+}
+
+.launch-dir__icon {
+  width: 2.5rem;
+  height: 2.5rem;
+  border-radius: 0.6rem;
+  flex-shrink: 0;
+  object-fit: cover;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+}
+
+.launch-dir__icon--mono {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.6875rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--blue);
+  background: var(--blue-dim);
+}
+
+.launch-dir__market {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.75rem;
+  padding: 0.85rem 0;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+
+@media (max-width: 720px) {
+  .launch-dir__market {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.launch-dir__mstat {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  min-width: 0;
+}
+
+.launch-dir__mstat-label {
+  font-size: 0.6875rem;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.launch-dir__mstat-value {
+  font-size: 0.95rem;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.launch-dir__chg--up {
+  color: var(--green);
+}
+
+.launch-dir__chg--down {
+  color: var(--red);
+}
+
+.launch-dir__src {
+  margin: 0.5rem 0 0.9rem;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.launch-dir__cta {
+  padding: 1.25rem 1.35rem;
+  margin-bottom: 0;
+}
+
+.launch-dir__cta p {
+  margin: 0 0 0.6rem;
+  font-size: 0.9rem;
+}
+
+/* ─── About page structure ─── */
+
+.about-page > header {
+  margin-bottom: 1.5rem;
+}
+
+.about-section {
+  margin-bottom: 2.5rem;
+}
+
+.about-section:last-of-type {
+  margin-bottom: 0;
+}
+
+.about-section > h2 {
+  color: var(--text);
+  font-size: 0.85rem;
+  padding-bottom: 0.5rem;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 1rem;
+}
+
+.about-page .launch-cta,
+.about-page .launch-pod,
+.about-page .launch-steps,
+.about-page .launch-guarantees {
+  margin-bottom: 0;
+}
+
+.about-idea p:first-of-type {
+  font-size: 1rem;
+  color: var(--text);
+}
+
+.about-flow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  list-style: none;
+  margin: 0 0 1rem;
+  padding: 0;
+}
+
+.about-flow li {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.about-flow__chip {
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  padding: 0.35rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-card);
+  color: var(--text);
+}
+
+.about-flow__arrow {
+  color: var(--text-muted);
+}
+
+.about-page .launch-step {
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.about-step__head {
+  display: flex;
+  align-items: baseline;
+  gap: 0.7rem;
+}
+
+.about-step__num {
+  font-size: 1.3rem;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--blue);
+}
+
+.about-step__head h3 {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.about-guarantee {
+  border-left: 2px solid var(--green);
+}
+
+.about-pod .agents-card__actions {
+  margin-top: 0.25rem;
 }
